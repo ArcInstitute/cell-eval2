@@ -17,7 +17,6 @@ from cell_eval2.config import EvalConfig
 from cell_eval2.moments import (group_fraction_sums, cell_mean_means, cell_mean_jackknife,
                                 correction_for, correction_per_gene_for)
 from cell_eval2.settings import build_settings, settings_to_config
-from metric_drift.score_tree import replay_config
 
 CM = "cell_mean_lognorm"
 
@@ -230,6 +229,11 @@ def test_precompute_cache_accepts_cell_mean_on_any_v2_side(input_type, tmp_path)
 
 
 def test_replay_refuses_a_cell_mean_document_without_its_target_sum(synthetic_counts_pair):
+    # `metric_drift` is `internal:tools/metric_drift/`, on pytest's pythonpath here. `tools/**`
+    # does not ship (PUBLISH_SET.txt), so in the public tree this test skips instead of breaking
+    # collection.
+    replay_config = pytest.importorskip("metric_drift.score_tree",
+                                        exc_type=ModuleNotFoundError).replay_config
     _, facts = run._compute_metrics_with_facts(*synthetic_counts_pair, config=_cfg())
     settings = build_settings(facts)
     assert settings["expr_pseudobulk"] == "cell_mean" and settings["cell_mean_target_sum"] == 1e4

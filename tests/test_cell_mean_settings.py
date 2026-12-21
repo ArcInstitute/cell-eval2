@@ -13,7 +13,6 @@ from cell_eval2.config import DEParams, EvalConfig, active_settings, load_config
 from cell_eval2.moments import DEFAULT_CELL_MEAN_TARGET_SUM
 from cell_eval2.run import RunFacts
 from cell_eval2.settings import build_settings, settings_to_config
-from metric_drift.score_tree import replay_config
 
 def test_the_field_is_last_defaults_to_1e4_and_is_a_float():
     names = [f.name for f in dataclasses.fields(EvalConfig)]
@@ -106,6 +105,11 @@ def test_every_preset_keeps_its_values():
 
 
 def test_group_sum_settings_and_drift_records_replay_without_the_new_key():
+    # `metric_drift` is `internal:tools/metric_drift/`, on pytest's pythonpath here. `tools/**`
+    # does not ship (PUBLISH_SET.txt), so in the public tree this test skips instead of breaking
+    # collection.
+    replay_config = pytest.importorskip("metric_drift.score_tree",
+                                        exc_type=ModuleNotFoundError).replay_config
     cfg = _pin(EvalConfig(expr_pseudobulk="group_sum"))
     facts = RunFacts(config=cfg, input_type_real="counts", input_type_pred="counts",
                      comparator="bulk_lognorm", device="cpu", de_backend="pdex",

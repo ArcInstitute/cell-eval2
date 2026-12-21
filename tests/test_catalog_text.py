@@ -4,7 +4,6 @@ from cell_eval2.catalog import CATALOG, CONTEXT_CATALOG
 from cell_eval2.catalog_text import (AXES, FACETS, FAMILIES, METRIC_TEXT, STATISTICS,
                                      CONTEXT_AXES, CONTEXT_FACETS, CONTEXT_STATISTICS,
                                      de_method, metric_text, text_key)
-from catalog_text_sync import DRAFT, differences, emit, parse_draft
 
 _K = (50, 100, 200, 500)
 FAMILY_MEMBERS = {   # design §7, verbatim
@@ -34,12 +33,16 @@ FAMILY_MEMBERS = {   # design §7, verbatim
 def test_generated_tables_match_draft_and_emit_round_trip():
     from cell_eval2 import catalog_text
 
-    tables = parse_draft(DRAFT.read_text())
+    # `catalog_text_sync` is `internal:tools/catalog_text_sync.py`, on pytest's pythonpath here.
+    # `tools/**` does not ship (PUBLISH_SET.txt), so in the public tree this test skips instead
+    # of breaking collection.
+    sync = pytest.importorskip("catalog_text_sync", exc_type=ModuleNotFoundError)
+    tables = sync.parse_draft(sync.DRAFT.read_text())
     emitted = {"MetricText": catalog_text.MetricText}
-    exec(emit(tables), emitted)
+    exec(sync.emit(tables), emitted)
     for name, table in tables.items():
-        assert differences(table, getattr(catalog_text, name), name) == []
-        assert differences(table, emitted[name], name) == []
+        assert sync.differences(table, getattr(catalog_text, name), name) == []
+        assert sync.differences(table, emitted[name], name) == []
 
 
 @pytest.mark.parametrize("replacement", [
@@ -49,10 +52,14 @@ def test_generated_tables_match_draft_and_emit_round_trip():
     "| `value` | Value | Duplicate key. | `mean` |\n| `value` | Value | Again. | `mean` |",
 ])
 def test_context_declarations_reject_malformed_rows(replacement):
-    before, context = DRAFT.read_text().split("## Context declarations\n", 1)
+    # `catalog_text_sync` is `internal:tools/catalog_text_sync.py`, on pytest's pythonpath here.
+    # `tools/**` does not ship (PUBLISH_SET.txt), so in the public tree this test skips instead
+    # of breaking collection.
+    sync = pytest.importorskip("catalog_text_sync", exc_type=ModuleNotFoundError)
+    before, context = sync.DRAFT.read_text().split("## Context declarations\n", 1)
     row = next(line for line in context.splitlines() if line.startswith("| `value` |"))
     with pytest.raises(ValueError):
-        parse_draft(before + "## Context declarations\n" + context.replace(row, replacement))
+        sync.parse_draft(before + "## Context declarations\n" + context.replace(row, replacement))
 
 
 def test_every_catalog_entry_has_one_row_and_every_row_an_entry():
