@@ -36,6 +36,54 @@ def test_identical_halves_give_a_zero_reference():
     assert row["nmae_ref_sqrt2"] == 0.0
 
 
+def test_none_preserves_the_base_reference_bits():
+    real = [-7.3, 2.1, -0.4, 6.7, -1.25, 0.3, -2.6, 4.8, -0.9, 1.7, -5.2, 3.4]
+    half_a = [-36.4, 1.3, 0.7, 8.2, -0.5, -0.2, -3.1, 2.9, -1.8, 0.6, -6.4, 4.5]
+    half_b = [-8.6, -1.4, 0.2, 5.9, -2.2, 0.8, -0.7, 3.6, -1.3, 2.4, -7.1, 1.9]
+    row = _nmae_ref_from_tables(_table(real), _table(half_a), _table(half_b),
+                                p_adj_threshold=0.05, min_gate_size=10,
+                                lfc_nmae_clip=None).row(0, named=True)
+    # Measured with the src tree from commit 9a1f9083.
+    assert row["nmae_ref_raw"].hex() == "0x1.383aac8782452p+0"
+    assert row["nmae_ref_sqrt2"].hex() == "0x1.b98f0b0b2edc6p-1"
+    assert row["n_gate"] == 12
+
+
+def test_integer_reference_lfcs_use_fractional_clip_bounds():
+    row = _nmae_ref_from_tables(_table([6] * _N), _table([6] * _N), _table([0] * _N),
+                                p_adj_threshold=0.05, min_gate_size=10,
+                                lfc_nmae_clip=5.5).row(0, named=True)
+    assert row["nmae_ref_raw"] == 1.0
+    assert row["n_gate"] == _N
+
+
+@pytest.mark.parametrize("bad", [0.0, 0.005, float("nan")])
+def test_the_reference_refuses_invalid_clips_directly(bad):
+    table = _table(_REAL_LFC)
+    with pytest.raises(ValueError, match="lfc_nmae_clip"):
+        _nmae_ref_from_tables(table, table, table, p_adj_threshold=0.05,
+                              min_gate_size=10, lfc_nmae_clip=bad)
+
+
+@pytest.mark.parametrize("side", ["A", "B"])
+@pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan")])
+def test_the_reference_fills_each_half_before_clipping_without_changing_the_gate(side, bad):
+    full = _table([-7.0] + [-1.0] * 11)
+    halves = {"A": [-9.0] + [-1.0] * 11, "B": [-8.0] + [-1.0] * 11}
+    clean = _nmae_ref_from_tables(full, _table(halves["A"]), _table(halves["B"]),
+                                  p_adj_threshold=0.05, min_gate_size=10,
+                                  lfc_nmae_clip=5.0).row(0, named=True)
+    halves[side][0] = bad
+    row = _nmae_ref_from_tables(full, _table(halves["A"]), _table(halves["B"]),
+                                p_adj_threshold=0.05, min_gate_size=10,
+                                lfc_nmae_clip=5.0).row(0, named=True)
+    # The filled half contributes 0 versus -5; the real denominator sums to 5 + 11.
+    assert row["nmae_ref_raw"] == pytest.approx(5.0 / 16.0, abs=1e-12)
+    assert row["nmae_ref_sqrt2"] == pytest.approx(5.0 / 16.0 / math.sqrt(2.0), abs=1e-12)
+    assert clean["nmae_ref_raw"] == 0.0
+    assert row["n_gate"] == clean["n_gate"] == _N
+
+
 def test_sqrt2_correction_is_exactly_sqrt2():
     """The corrected value is the raw one divided by sqrt(2) -- the ONE arithmetic claim
     the correction makes. Spec section 3.2: Var(e_half) = 2 Var(e_full), so the ratio of
@@ -646,3 +694,45 @@ def test_degeneracy_warning_thresholds_on_the_RAW_mean(caplog, mean_raw, should_
     assert fired is should_warn, caplog.text
     if should_warn:
         assert f"{mean_raw:.4f}" in caplog.text     # names the RAW value, not the sqrt2 one
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_the_reference_clips_both_halves_and_the_denominator(swap):
+    real = [-7.0] + [-1.0] * 11
+    half_a = _table([-36.0] + real[1:])
+    half_b = _table([-9.0, -2.0] + real[2:])
+    if swap:
+        half_a, half_b = half_b, half_a
+    for clip, want in ((None, 28 / 18), (5.0, 1 / 16)):
+        out = _nmae_ref_from_tables(_table(real), half_a, half_b,
+                                   p_adj_threshold=0.05, min_gate_size=10,
+                                   lfc_nmae_clip=clip)
+        row = out.row(0, named=True)
+        assert row["nmae_ref_raw"] == pytest.approx(want, rel=1e-12)
+        assert row["n_gate"] == 12
+
+
+def test_compute_lfc_nmae_reference_passes_the_effective_clip(monkeypatch):
+    from dataclasses import replace
+    import anndata as ad
+    import cell_eval2.lfc_nmae_ref as mod
+    from cell_eval2.config import EvalConfig
+
+    obs = pl.DataFrame({"target": ["non-targeting"] * 20 + ["A"] * 40}).to_pandas()
+    obs.index = [f"c{i}" for i in range(60)]
+    adata = ad.AnnData(X=np.ones((60, 4), dtype="float32"), obs=obs)
+    monkeypatch.setattr(mod, "_compute_de_side", lambda *a, **kw: _table(_REAL_LFC))
+    original = mod._nmae_ref_from_tables
+    clips = []
+
+    def spy(*args, **kwargs):
+        clips.append(kwargs["lfc_nmae_clip"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "_nmae_ref_from_tables", spy)
+    cfg = EvalConfig(device="cpu")
+    mod.compute_lfc_nmae_reference(adata, config=cfg)
+    mod.compute_lfc_nmae_reference(adata, config=replace(cfg, de=replace(cfg.de, lfc_nmae_clip=None)))
+    monkeypatch.setattr(mod, "effective_lfc_nmae_clip", lambda cfg: 7.5)
+    mod.compute_lfc_nmae_reference(adata, config=cfg)
+    assert clips == [5.0, None, 7.5]

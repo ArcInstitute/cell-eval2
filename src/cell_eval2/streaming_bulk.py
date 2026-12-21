@@ -12,7 +12,9 @@ import itertools
 import numpy as np
 import scipy.sparse as sp
 
-from .moments import DEFAULT_BULK_TARGET_SUM, GroupMoments, _loo_bulk
+from .moments import (DEFAULT_CELL_MEAN_TARGET_SUM, DEFAULT_BULK_TARGET_SUM, GroupMoments,
+                      _loo_bulk, PSEUDOBULK_COMPARATORS, cell_fractions, cell_mean_means,
+                      cell_mean_jackknife_update, cell_mean_jackknife_finalize)
 from .norm import _csr_row_block  # noqa: F401  -- re-export: PR #73's tests and gpu/bulk import it here
 from .prep import bulk_lognorm_means
 from .stream import iter_blocks, read_reference_block, shad_metadata
@@ -91,11 +93,25 @@ def _streaming_jackknife(make_blocks, sums, counts, bulk_target_sum, *, chunk=51
     return out, gene
 
 
+def _streaming_cell_mean_jackknife(make_blocks, frac_sums, counts, target_sum, *, per_gene=False):
+    """Sparse second pass over fractions, with the same replay tripwire as group_sum."""
+    s1, s2 = np.zeros_like(frac_sums), np.zeros_like(frac_sums)
+    seen = 0
+    for X, codes in make_blocks():
+        seen += cell_mean_jackknife_update(s1, s2, cell_fractions(X), codes,
+                                           frac_sums, counts, target_sum)
+    want = int(counts.sum())
+    if seen != want:
+        raise ValueError(f"the jackknife second pass saw {seen} cells where the first pass counted "
+                         f"{want}. make_blocks() must return a FRESH iterator over the SAME cells.")
+    return cell_mean_jackknife_finalize(s1, s2, counts, per_gene=per_gene)
+
+
 def _check_per_gene_jk(per_gene_jk: bool, with_moments: bool, norms) -> None:
     """`per_gene_jk=True` must be satisfiable, or it is a silent no-op.
 
     Both kernels return early when moments are off, and the terms are only ever built for
-    `bulk_lognorm`, so a caller asking for the decomposition under any other combination used to
+    pseudobulk comparators, so a caller asking under any other combination would
     get `jk_gene=None` back with no complaint -- indistinguishable from asking for it and having
     it come out empty. `signal_fraction_mask` then fails much later, on a `None`.
     """
@@ -106,16 +122,17 @@ def _check_per_gene_jk(per_gene_jk: bool, with_moments: bool, norms) -> None:
             "per_gene_jk=True requires with_moments=True: the per-gene terms are part of the "
             "moments bundle, and the moment-free path returns before any jackknife runs."
         )
-    if "bulk_lognorm" not in list(norms):
+    if not any(n in PSEUDOBULK_COMPARATORS for n in norms):
         raise ValueError(
-            "per_gene_jk=True requires 'bulk_lognorm' in norms -- the decomposition is of THAT "
-            f"comparator's delete-one correction and is not defined for the others. Got {list(norms)!r}."
+            "per_gene_jk=True requires 'bulk_lognorm' in norms or 'cell_mean_lognorm' -- "
+            f"the decomposition needs a pseudobulk comparator. Got {list(norms)!r}."
         )
 
 
 def streaming_pseudobulk(path, *, pert_col, norms, target_sum, noise=None, device="cpu",
                          with_median_umi=False, with_moments=False, per_gene_jk=False,
-                         bulk_target_sum: float = DEFAULT_BULK_TARGET_SUM):
+                         bulk_target_sum: float = DEFAULT_BULK_TARGET_SUM,
+                         cell_mean_target_sum: float = DEFAULT_CELL_MEAN_TARGET_SUM):
     """Per-perturbation pseudobulk over a packed ``.shad`` archive.
 
     Returns ``{norm: (perts, means)}``. Optional extras are APPENDED in a fixed order, so
@@ -177,12 +194,14 @@ def streaming_pseudobulk(path, *, pert_col, norms, target_sum, noise=None, devic
                                            with_moments=with_moments,
                                            per_gene_jk=per_gene_jk,
                                            bulk_target_sum=bulk_target_sum,
+                                           cell_mean_target_sum=cell_mean_target_sum,
                                            make_blocks=make_blocks)
     else:
         result = _streaming_pseudobulk_cpu(blocks, perts, P, G, norms, target_sum,
                                            with_moments=with_moments,
                                            per_gene_jk=per_gene_jk,
                                            bulk_target_sum=bulk_target_sum,
+                                           cell_mean_target_sum=cell_mean_target_sum,
                                            make_blocks=make_blocks)
     out, moments = result if with_moments else (result, None)
     extras = []
@@ -206,7 +225,8 @@ def _tee_library_sizes(blocks, sink):
 
 def _streaming_pseudobulk_cpu(blocks, perts, P, G, norms, target_sum, with_moments=False,
                               per_gene_jk=False,
-                              bulk_target_sum: float = DEFAULT_BULK_TARGET_SUM, make_blocks=None):
+                              bulk_target_sum: float = DEFAULT_BULK_TARGET_SUM,
+                              cell_mean_target_sum: float = DEFAULT_CELL_MEAN_TARGET_SUM, make_blocks=None):
     """CPU grouped-mean over ``blocks`` (fp64 sum-then-divide). Returns ``{norm: (perts, means)}``,
     or ``({norm: (perts, means)}, {norm: GroupMoments})`` when ``with_moments``.
 
@@ -239,6 +259,12 @@ def _streaming_pseudobulk_cpu(blocks, perts, P, G, norms, target_sum, with_momen
             _scatter_rows(acc["counts"], grp_of_nnz, Xc)
             if sumsq is not None:
                 np.add.at(sumsq["counts"], grp_of_nnz, Xc.data * Xc.data)
+        if "cell_mean_lognorm" in acc:
+            F = cell_fractions(Xc)
+            groups = codes[np.repeat(np.arange(F.shape[0]), np.diff(F.indptr))]
+            _scatter_rows(acc["cell_mean_lognorm"], groups, F)
+            if sumsq is not None:
+                np.add.at(sumsq["cell_mean_lognorm"], groups, F.data * F.data)
         if "normalized" in acc or "lognorm" in acc:
             libs = np.asarray(Xc.sum(axis=1)).ravel()
             libs[libs == 0] = 1.0
@@ -273,7 +299,8 @@ def _streaming_pseudobulk_cpu(blocks, perts, P, G, norms, target_sum, with_momen
         # pipeline (prep.pseudobulk, log_space=False on a lognorm-X) takes the *arithmetic*
         # mean of those log-values with NO trailing expm1 -- so we deliberately do not apply
         # expm1 here (doing so would diverge from compute_metrics by orders of magnitude).
-        means = acc[n] / denom[:, None]
+        means = (cell_mean_means(acc[n], counts, cell_mean_target_sum)
+                 if n == "cell_mean_lognorm" else acc[n] / denom[:, None])
         out[n] = (perts.copy(), means)
     if not with_moments:
         return out
@@ -284,11 +311,20 @@ def _streaming_pseudobulk_cpu(blocks, perts, P, G, norms, target_sum, with_momen
         got = _streaming_jackknife(make_blocks, acc["counts"], counts, bulk_target_sum,
                                    per_gene=per_gene_jk)
         jk, jk_gene = got if per_gene_jk else (got, None)
+    cell_jk = cell_jk_gene = None
+    if "cell_mean_lognorm" in norms:
+        if make_blocks is None:
+            raise ValueError("cell_mean_lognorm moments require a fresh second-pass block factory")
+        got = _streaming_cell_mean_jackknife(make_blocks, acc["cell_mean_lognorm"], counts,
+                                            cell_mean_target_sum, per_gene=per_gene_jk)
+        cell_jk, cell_jk_gene = got if per_gene_jk else (got, None)
+    jk_by_norm = {"bulk_lognorm": jk, "cell_mean_lognorm": cell_jk}
+    gene_by_norm = {"bulk_lognorm": jk_gene, "cell_mean_lognorm": cell_jk_gene}
     moments = {
         n: GroupMoments(perts=perts.copy(), counts=counts.astype(np.float64),
                         sumsq=sumsq[_moment_key(n)],
-                        jk=jk if n == "bulk_lognorm" else None,
-                        jk_gene=jk_gene if n == "bulk_lognorm" else None)
+                        jk=jk_by_norm.get(n),
+                        jk_gene=gene_by_norm.get(n))
         for n in norms
     }
     return out, moments
@@ -296,7 +332,8 @@ def _streaming_pseudobulk_cpu(blocks, perts, P, G, norms, target_sum, with_momen
 
 def _streaming_pseudobulk_gpu(blocks, perts, P, G, norms, target_sum, with_moments=False,
                               per_gene_jk=False,
-                              bulk_target_sum: float = DEFAULT_BULK_TARGET_SUM, make_blocks=None):
+                              bulk_target_sum: float = DEFAULT_BULK_TARGET_SUM,
+                              cell_mean_target_sum: float = DEFAULT_CELL_MEAN_TARGET_SUM, make_blocks=None):
     """GPU grouped-mean over ``blocks`` via :class:`gpu.bulk.GroupedMeanAccumulator`.
 
     ``perts`` is the sorted unique group label set; each block's labels map to group codes
@@ -310,13 +347,14 @@ def _streaming_pseudobulk_gpu(blocks, perts, P, G, norms, target_sum, with_momen
     acc = GroupedMeanAccumulator(
         P, G, normalizations=norms, target_sum=target_sum, device="cuda",
         with_moments=with_moments, bulk_target_sum=bulk_target_sum,
+        cell_mean_target_sum=cell_mean_target_sum,
     )
     for X, labels in blocks:
         codes = np.searchsorted(perts, labels).astype(np.intp)
         acc.update(X.tocsr(), codes)
-    if with_moments and "bulk_lognorm" in norms:
+    if with_moments and any(n in PSEUDOBULK_COMPARATORS for n in norms):
         if make_blocks is None:
-            raise ValueError("bulk_lognorm moments require a fresh second-pass block factory")
+            raise ValueError("pseudobulk jackknife moments require a fresh second-pass block factory")
         acc.jackknife(make_blocks, per_gene=per_gene_jk)
     finalized = acc.finalize()  # {norm: (group_idx, means_fp32)}; group_idx aligns to perts order
     out = {n: (perts.copy(), finalized[n][1]) for n in norms}
@@ -341,7 +379,8 @@ def _scatter_rows(dst, grp_of_nnz, Xcsr):
 
 def inmem_pseudobulk(adata, *, pert_col, norms, target_sum, device="cpu",
                      block_rows=_INMEM_BLOCK_ROWS, with_moments=False, per_gene_jk=False,
-                     bulk_target_sum: float = DEFAULT_BULK_TARGET_SUM):
+                     bulk_target_sum: float = DEFAULT_BULK_TARGET_SUM,
+                     cell_mean_target_sum: float = DEFAULT_CELL_MEAN_TARGET_SUM):
     """Grouped-mean pseudobulk over row-blocks of a resident ``adata.X`` via
     :class:`gpu.bulk.GroupedMeanAccumulator`.
 
@@ -394,6 +433,7 @@ def inmem_pseudobulk(adata, *, pert_col, norms, target_sum, device="cpu",
     acc = GroupedMeanAccumulator(
         P, G, normalizations=norms, target_sum=target_sum, device=device,
         with_moments=with_moments, bulk_target_sum=bulk_target_sum,
+        cell_mean_target_sum=cell_mean_target_sum,
     )
     X = adata.X
     n = int(X.shape[0])
@@ -419,7 +459,7 @@ def inmem_pseudobulk(adata, *, pert_col, norms, target_sum, device="cpu",
 
     for Xb, block_codes in make_blocks():
         acc.update(Xb, block_codes)
-    if with_moments and "bulk_lognorm" in norms:
+    if with_moments and any(n in PSEUDOBULK_COMPARATORS for n in norms):
         acc.jackknife(make_blocks, per_gene=per_gene_jk)
     finalized = acc.finalize()  # {norm: (group_idx aligned to perts order, means_fp32)}
     # Reuse the per-cell totals the accumulator already computed (libs_host) for the counts

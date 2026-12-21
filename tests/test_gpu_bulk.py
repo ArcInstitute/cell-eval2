@@ -633,3 +633,110 @@ def test_pinned_budget_is_a_power_of_two_at_most_256_mib():
     budget = bulk._PINNED_H2D_BUDGET_BYTES
     assert budget & (budget - 1) == 0
     assert budget <= 1 << 28
+
+
+# --- D41 a: the GPU adds cell_mean sums in a fixed order (np.add.at's), not by atomics ---
+# cupy's atomic add.at / weighted bincount are exact for integer sums only. For the cell_mean
+# fractions they let the last digits vary run to run and with the block split, which failed the
+# first GPU gate's partial-vs-whole tests (tests/test_scale_runner.py) by ~1 ULP.
+def _bits(a):
+    return np.ascontiguousarray(_host(a), dtype=np.float64).view(np.uint64)
+
+
+def _order_sensitive(rng, n):
+    # signs mixed, magnitudes over ~30 binary orders: nearly any change of addition order moves
+    # the last digits of a sum of these
+    return rng.standard_normal(n) * np.exp2(rng.integers(-20, 10, size=n))
+
+
+@pytest.mark.parametrize("device", ["cpu", _cuda])
+def test_ordered_add_at_is_numpy_add_at_bit_for_bit(device):
+    from cell_eval2.gpu import xp_for
+    from cell_eval2.gpu.ordered import ordered_add_at
+    xp = xp_for(device)
+    rng = np.random.default_rng(41)
+    n = 50_000
+    rows, cols = rng.integers(0, 3, size=n), rng.integers(0, 4, size=n)   # ~4,000 per cell
+    v = _order_sensitive(rng, n)
+    start2, start1 = rng.standard_normal((2, 3, 4)), rng.standard_normal(3)
+    want_a, want_b, want_c = start2[0].copy(), start2[1].copy(), start1.copy()
+    np.add.at(want_a, (rows, cols), v)
+    np.add.at(want_b, (rows, cols), v * v)
+    np.add.at(want_c, rows, v)
+    got_a, got_b, got_c = (xp.asarray(a.copy()) for a in (start2[0], start2[1], start1))
+    # two destinations sharing one index (one sort), then the 1-D form
+    ordered_add_at((xp.asarray(rows), xp.asarray(cols)),
+                   (got_a, xp.asarray(v)), (got_b, xp.asarray(v * v)))
+    ordered_add_at(xp.asarray(rows), (got_c, xp.asarray(v)))
+    for got, want in ((got_a, want_a), (got_b, want_b), (got_c, want_c)):
+        np.testing.assert_array_equal(_bits(got), _bits(want))
+
+
+@pytest.mark.parametrize("device", ["cpu", _cuda])
+def test_ordered_add_at_refuses_an_index_out_of_range(device):
+    # np.add.at raises; the cupy kernel would write out of bounds, so it checks first
+    from cell_eval2.gpu import xp_for
+    from cell_eval2.gpu.ordered import ordered_add_at
+    xp = xp_for(device)
+    ok, bad = xp.asarray(np.array([0, 1])), xp.asarray(np.array([0, 2]))
+    v = xp.asarray(np.array([1.0, 2.0]))
+    with pytest.raises(IndexError):
+        ordered_add_at((bad, ok), (xp.zeros((2, 2)), v))
+    with pytest.raises(IndexError):
+        ordered_add_at((ok, bad), (xp.zeros((2, 2)), v))
+    with pytest.raises(IndexError):
+        ordered_add_at(bad, (xp.zeros(2), v))
+
+
+@pytest.mark.parametrize("device", [_cuda])
+def test_cupy_row_sums_add_each_row_in_stored_order(device):
+    import cupy
+    from cell_eval2.gpu.ordered import cupy_row_sums
+    rng = np.random.default_rng(43)
+    lengths = rng.integers(0, 3000, size=200)
+    lengths[[0, 7, 199]] = 0                                   # empty rows, first and last too
+    indptr = np.concatenate(([0], np.cumsum(lengths)))
+    data = _order_sensitive(rng, int(indptr[-1]))
+    want = np.bincount(np.repeat(np.arange(lengths.size), lengths), weights=data,
+                       minlength=lengths.size)                 # sequential per bin
+    got = cupy_row_sums(cupy.asarray(data), cupy.asarray(indptr))
+    np.testing.assert_array_equal(_bits(got), _bits(want))
+    no_values = cupy_row_sums(cupy.zeros(0), cupy.zeros(4, dtype=cupy.int64))   # nnz == 0
+    np.testing.assert_array_equal(_bits(no_values), _bits(np.zeros(3)))
+
+
+@pytest.mark.parametrize("kind", ["integer", "fractional"])
+@pytest.mark.parametrize("device", ["cpu", _cuda])
+def test_cell_mean_sums_repeat_bit_for_bit(device, kind):
+    # One block, 7-row blocks, 1,000-row blocks, and the first configuration twice: the fp64
+    # first-pass sums, the sum-of-squares diagnostic, jk, jk_gene and the fp32 means agree bit for
+    # bit. ~1,000 cells per (group, gene) make every destination order-sensitive. On cuda the
+    # first-pass sums and the diagnostic also equal the CPU device's (same values, same order);
+    # the jackknife and the means are not compared across devices (CUDA's log1p is not libm's).
+    rng = np.random.default_rng(44)
+    n, g, P = 3000, 40, 3
+    if kind == "integer":
+        values = rng.poisson(2.0, size=(n, g))
+    else:  # allow_fractional_counts: the per-cell totals are order-sensitive too
+        values = rng.gamma(0.5, 3.0, size=(n, g)) * (rng.random((n, g)) < 0.8)
+    X = sp.csr_matrix(values.astype(np.float32))
+    grp = rng.integers(0, P, size=n).astype(np.intp)
+    cm = "cell_mean_lognorm"
+
+    def run(split, on):
+        acc = GroupedMeanAccumulator(P, g, normalizations=[cm], target_sum=None, device=on,
+                                     with_moments=True)
+        for s in range(0, n, split):
+            acc.update(X[s:s + split], grp[s:s + split])
+        acc.jackknife(lambda: ((X[s:s + split], grp[s:s + split]) for s in range(0, n, split)),
+                      per_gene=True)
+        return (acc._acc[cm], acc._sumsq[cm], acc.jackknife_by_norm()[cm],
+                acc.jackknife_gene_by_norm()[cm], acc.finalize()[cm][1])
+
+    want = run(n, device)
+    for split in (n, 7, 1000):
+        for got_a, want_a in zip(run(split, device), want):
+            np.testing.assert_array_equal(_bits(got_a), _bits(want_a))
+    if device == "cuda":
+        for got_a, want_a in zip(want[:2], run(n, "cpu")[:2]):
+            np.testing.assert_array_equal(_bits(got_a), _bits(want_a))

@@ -53,8 +53,15 @@ de:
   fdr_scope: per_pert
   auc_pval_floor: min_nonzero
   auc_pval_floor_value: 1.0e-10
+  # neutral (#437 rule): the competition keeps the unclipped rule; the rule hash is unchanged
+  lfc_nmae_clip: null
 gather_threads: -1
 target_gene_map: null
 # The expression comparator's per-GROUP target sum (#264/#268). Declared here rather than
 # inherited from the dataclass default so reading this file tells you what v2 scores at.
 bulk_target_sum: 50000.0
+# The competition scores group sums. `group_sum` is the neutral value, so naming it here leaves
+# the frozen rule hash unchanged (spec 2026-11-26 §3.1).
+expr_pseudobulk: group_sum
+# Every field declared; inert under group_sum, outside the rule hash.
+cell_mean_target_sum: 10000.0

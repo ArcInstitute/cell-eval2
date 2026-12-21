@@ -31,6 +31,7 @@ def test_resolve_accepts_v1_and_v2_spellings():
 def test_version_toggle_same_value_different_label(synthetic_pair):
     pred, real = synthetic_pair
     v2 = compute_metrics(pred, real, metrics=["mae"], version="v2",
+                         expr_pseudobulk="group_sum",
                          pert_col="target", control="non-targeting",
                          input_type="lognorm")
     v1 = compute_metrics(pred, real, metrics=["mae"], version="v1",

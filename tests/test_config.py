@@ -400,7 +400,8 @@ def test_shipped_preset_yaml_values_match_to_dict():
         shipped = yaml.safe_load((cfg_dir / f"{v}.yaml").read_text())
         td = EvalConfig.for_version(v).to_dict()
         for k, val in shipped.items():
-            assert td[k] == val, f"{v}.yaml[{k}]={val!r} != to_dict()[{k}]={td[k]!r}"
+            recorded = {name: td[k][name] for name in val} if isinstance(val, dict) else td[k]
+            assert recorded == val, f"{v}.yaml[{k}]={val!r} != to_dict()[{k}]={recorded!r}"
 
 
 def test_device_and_pert_chunk_defaults():
@@ -510,10 +511,12 @@ def test_new_fields_are_appended_never_inserted():
 
     from cell_eval2.config import EvalConfig
 
-    assert [f.name for f in dataclasses.fields(EvalConfig)][-3:] == [
+    assert [f.name for f in dataclasses.fields(EvalConfig)][-5:] == [
         "gather_threads",
         "target_gene_map",
         "bulk_target_sum",
+        "expr_pseudobulk",
+        "cell_mean_target_sum",
     ]
 
 
@@ -597,3 +600,23 @@ def test_a_config_mutated_after_construction_is_caught_at_the_driver_boundary():
     # and a healthy config is unchanged by the revalidation
     assert _resolve_config(EvalConfig.v1(), {}).version == "v1"
     assert _resolve_config(EvalConfig(), {"version": "v1"}).version == "v1"
+
+
+def test_expr_pseudobulk_defaults_to_cell_mean_and_refuses_unknown_values():
+    for cfg in (EvalConfig(), EvalConfig.v1(), EvalConfig.v2()):
+        assert cfg.expr_pseudobulk == "cell_mean"
+    for bad in ("junk", "", None, "GROUP_SUM"):
+        with pytest.raises(ValueError, match="expr_pseudobulk"):
+            EvalConfig(expr_pseudobulk=bad)
+        with pytest.raises(ValueError, match="expr_pseudobulk"):
+            EvalConfig.from_dict({"expr_pseudobulk": bad})
+    assert EvalConfig.from_dict({"expr_pseudobulk": "group_sum"}).expr_pseudobulk == "group_sum"
+
+
+def test_set_override_accepts_both_pseudobulks():
+    from cell_eval2 import cli
+
+    cfg = cli._apply_set_overrides(EvalConfig(), ["expr_pseudobulk=group_sum"])
+    assert cfg.expr_pseudobulk == "group_sum"
+    cfg = cli._apply_set_overrides(EvalConfig(), ["expr_pseudobulk=cell_mean"])
+    assert cfg.expr_pseudobulk == "cell_mean"

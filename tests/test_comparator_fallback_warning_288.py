@@ -29,6 +29,7 @@ def _resolve(caplog, *, version, pred, real):
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger=norm.__name__):
         got = norm.resolve_comparator(
+            expr_pseudobulk="group_sum",
             version=version, pred_input_type=pred, real_input_type=real,
         )
     return got, [r for r in caplog.records if r.levelno >= logging.WARNING]
@@ -89,5 +90,6 @@ def test_the_competition_preset_cannot_reach_the_fallback():
     assert cfg.input_type == "counts"
     assert cfg.autodetect_input_type is False
     assert norm.resolve_comparator(
+        expr_pseudobulk=cfg.expr_pseudobulk,
         version=cfg.version, pred_input_type=cfg.input_type, real_input_type=cfg.input_type,
     ) == "bulk_lognorm"

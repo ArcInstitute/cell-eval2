@@ -8,7 +8,7 @@ import pytest
 
 from cell_eval2 import baseline, settings
 from cell_eval2.baseline import DIGEST_EXEMPT_FIELDS, _environment_record, config_digest
-from cell_eval2.config import DEParams, EvalConfig, FilterParams
+from cell_eval2.config import ADDED_SETTINGS, DEParams, EvalConfig, FilterParams
 from cell_eval2.run import RunFacts, _compute_metrics_with_facts
 from cell_eval2.settings import (FACT_PATHS, NO_NEUTRAL, NOT_RECORDED, SETTINGS,
                                  SettingsMismatch, build_settings, check_facts,
@@ -43,7 +43,7 @@ def _leaves(d, prefix=()):
 
 
 def _facts(**kw):
-    base = dict(config=EvalConfig(), input_type_real="counts", input_type_pred="counts",
+    base = dict(config=EvalConfig(expr_pseudobulk="group_sum"), input_type_real="counts", input_type_pred="counts",
                 comparator="bulk_lognorm", device="cpu", de_backend="pdex",
                 de_backend_used=True, scoring_path="in_memory", labels=("A", "B"))
     return RunFacts(**{**base, **kw})
@@ -62,13 +62,17 @@ def test_the_registry_is_the_0_20_0_key_set_and_later_keys_declare_neutral_value
     assert paths >= KEYS_0_20_0 and len(paths) == len(SETTINGS)
     for k in SETTINGS:
         assert (k.neutral is NO_NEUTRAL) == (_dotted(k.path) in KEYS_0_20_0), k.path
+    assert {k.path: k.neutral for k in SETTINGS if k.neutral is not NO_NEUTRAL} == {
+        s.path: s.neutral for s in ADDED_SETTINGS}
     assert FACT_PATHS == ("pert_col", "control", "input_type_real", "input_type_pred",
                           "comparator", "de.engine", "scoring_path")
 
 
 def test_settings_hold_exactly_the_registry_keys():
     s = build_settings(_facts())
-    assert {_dotted(p) for p in _leaves(s)} == {_dotted(k.path) for k in SETTINGS}
+    assert {_dotted(p) for p in _leaves(s)} == {
+        _dotted(k.path) for k in SETTINGS} - {"expr_pseudobulk", "cell_mean_target_sum"}
+    assert "expr_pseudobulk" not in s
     assert not ({"input_type", "metrics"} | DIGEST_EXEMPT_FIELDS) & set(s)
     assert s["target_gene_map"] is None and s["scoring_path"] == "in_memory"
     assert s["de"]["engine"] == "pdex" and s["de"]["backend"] == "pdex"

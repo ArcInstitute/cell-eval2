@@ -363,7 +363,7 @@ def test_warm_full_profile_hit_still_streams_once_for_pseudobulk(tmp_path, monke
     partition_inmem._build_reference_streaming_core(
         FakeSource(seed=7), config=cfg, cache_dir=str(cold_dir), mem_budget=_BIG,
         comparator=comparator, real_de_provider=prov_cold)
-    npz_cold = dict(np.load(cold_dir / "real_pseudobulk_bulk_lognorm.npz"))
+    npz_cold = dict(np.load(cold_dir / f"real_pseudobulk_{comparator}.npz"))
 
     calls.clear()
     warm_source = FakeSource(seed=7)
@@ -372,7 +372,7 @@ def test_warm_full_profile_hit_still_streams_once_for_pseudobulk(tmp_path, monke
     partition_inmem._build_reference_streaming_core(
         warm_source, config=cfg, cache_dir=str(warm_dir), mem_budget=_BIG,
         comparator=comparator, real_de_provider=prov_warm)
-    npz_warm = dict(np.load(warm_dir / "real_pseudobulk_bulk_lognorm.npz"))
+    npz_warm = dict(np.load(warm_dir / f"real_pseudobulk_{comparator}.npz"))
 
     assert warm_source.iter_calls == 1
     assert np.array_equal(npz_cold["perts"], npz_warm["perts"])

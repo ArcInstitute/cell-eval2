@@ -9,9 +9,11 @@ import pytest
 
 import cell_eval2.baseline as baseline
 import cell_eval2.cli as cli
+import cell_eval2.config as config_module
 import cell_eval2.run as run
 import cell_eval2.settings as settings
 from cell_eval2.catalog import CATALOG, resolve_metrics
+from cell_eval2.config import AddedSetting
 from cell_eval2.de_compute import _BACKEND_MODULE
 from cell_eval2.evaluation_results import FILENAME, load_document
 from cell_eval2.settings import SETTINGS, settings_to_config
@@ -140,7 +142,12 @@ def test_settings_to_config_replays_every_recorded_setting(first):
     s = doc["suite"]["settings"]
     for key in SETTINGS:
         if key.field is not None:
-            assert _get(cfg.to_dict(), key.field) == _get(s, key.path), key.path
+            try:
+                expected = _get(s, key.path)
+            except KeyError:
+                assert key.neutral is not settings.NO_NEUTRAL, key.path
+                expected = key.neutral
+            assert _get(cfg.to_dict(), key.field) == expected, key.path
     assert cfg.metrics == list(doc["metrics"])                 # document order (Task 6)
 
 
@@ -261,6 +268,8 @@ def test_a_missing_key_takes_its_declared_neutral_value(monkeypatch, first):
     keys = [dataclasses.replace(k, neutral=12345.0) if k.path == ("target_sum",) else k
             for k in settings.SETTINGS]
     monkeypatch.setattr(settings, "SETTINGS", tuple(keys))
+    monkeypatch.setattr(config_module, "ADDED_SETTINGS", (*config_module.ADDED_SETTINGS,
+                        AddedSetting(("target_sum",), 12345.0)))
     assert settings_to_config(doc).target_sum == 12345.0      # the neutral value, not the default
     monkeypatch.setattr(settings, "SETTINGS", tuple(
         dataclasses.replace(k, neutral=settings.NO_NEUTRAL) if k.path == ("target_sum",) else k
@@ -337,3 +346,36 @@ def test_settings_from_refuses_a_metric_override_before_scoring(first, tmp_path,
                         lambda *a, **k: pytest.fail("a metric ran"))
     with pytest.raises(SystemExit, match="--settings-from:.*metrics"):
         _replay(tmp_path / "o", "--set", "metrics=[pds_l1]")
+
+
+def test_a_missing_added_setting_is_refused_where_it_would_be_active(monkeypatch, first):
+    doc = load_document(first.doc)
+    del doc["suite"]["settings"]["bulk_target_sum"]
+    monkeypatch.setattr(settings, "SETTINGS", tuple(
+        dataclasses.replace(k, neutral=50_000.0) if k.path == ("bulk_target_sum",) else k
+        for k in settings.SETTINGS))
+    monkeypatch.setattr(config_module, "ADDED_SETTINGS", (*config_module.ADDED_SETTINGS, AddedSetting(
+        ("bulk_target_sum",), 50_000.0, omit_when=lambda d: d.get("target_gene_map") is None)))
+    assert settings_to_config(doc).bulk_target_sum == 50_000.0      # inert there: accepted
+    doc["suite"]["settings"]["target_gene_map"] = {"G0": "G0"}
+    with pytest.raises(ValueError, match="Missing setting: bulk_target_sum"):
+        settings_to_config(doc)                                     # active: a writer records it
+
+
+def test_a_document_without_expr_pseudobulk_replays_to_group_sum(first):
+    doc = load_document(first.doc)
+    assert doc["suite"]["settings"].pop("expr_pseudobulk") == "cell_mean"
+    assert doc["suite"]["settings"].pop("cell_mean_target_sum") == 10_000.0
+    assert settings_to_config(doc).expr_pseudobulk == "group_sum"
+
+
+def test_an_explicit_group_sum_setting_replays(first):
+    doc = load_document(first.doc)
+    doc["suite"]["settings"]["expr_pseudobulk"] = "group_sum"
+    assert settings_to_config(doc).expr_pseudobulk == "group_sum"
+
+
+def test_replay_with_explicit_cell_mean_override_is_not_a_change(first, tmp_path):
+    _replay(tmp_path / "o", "--set", "expr_pseudobulk=cell_mean")
+    assert load_document(tmp_path / "o" / FILENAME)["suite"]["settings"] == \
+        load_document(first.doc)["suite"]["settings"]

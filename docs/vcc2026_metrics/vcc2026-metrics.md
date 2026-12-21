@@ -83,8 +83,11 @@ s \;=\; \frac{u-b}{r-b}
 ```
 
 so that 0 is the baseline and 1 is a repeat of the experiment, and a context's score is the
-equal-weight mean of the six. Values above 1 occur and are reported rather than clipped, because the
-replicate is estimated from half-depth data. Negative values can also occur,
+equal-weight mean of the six. Values above 1 occur and are reported rather than clipped, for two
+reasons: the replicate is estimated from half-depth data, and even a full-depth repeat carries its
+own measurement noise on top of the reference's. A score of 1 is therefore a repeat of the
+experiment, not the best attainable score: a prediction closer to the true response than a repeat
+can score above it. Negative values can also occur,
 for a submission worse than the baseline, and are likewise reported. Four of the six members are
 unclamped; the expression error is clamped to $`[0, 1]`$ and the fold-change error is floored at
 $`-6`$. Each member's scaled range is stated in its own section.

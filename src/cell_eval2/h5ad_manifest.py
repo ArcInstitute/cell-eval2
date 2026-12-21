@@ -411,6 +411,7 @@ def score_h5ad_manifest(manifest, *, config=None, mem_budget, outdir=None) -> Sc
                 "computed in different expression spaces. Re-export the artifact."
             )
         comparator = _norm.resolve_comparator(
+            expr_pseudobulk=cfg.expr_pseudobulk,
             version=cfg.version, pred_input_type=pred_itype, real_input_type=itype,
         )
         with tempfile.TemporaryDirectory() as ref_dir, tempfile.TemporaryDirectory() as parts_dir:

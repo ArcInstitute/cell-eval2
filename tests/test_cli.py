@@ -468,7 +468,8 @@ def test_cli_prep_cache_real(tmp_path, synthetic_pair):
     cr = tmp_path / "cr"
     main(["prep-cache", "--side", "real", "--adata", str(rp),
           "--profile", "anndata", "--input-type", "lognorm",
-          "--comparator", "lognorm", "--cache-real", str(cr)])
+          "--comparator", "lognorm", "--set", "expr_pseudobulk=group_sum",
+          "--cache-real", str(cr)])
     # The `anndata` profile carries moment-consuming expression metrics (#198), so this writes the
     # MOMENTS artifact -- its own key prefix and its own `.moments.npz` extension, which is
     # exactly what keeps a moments run and a plain run from invalidating each other.

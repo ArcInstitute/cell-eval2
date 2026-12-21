@@ -12,11 +12,12 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from itertools import combinations
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from .catalog import CATALOG, METRICS_VERSION
+from .catalog import CATALOG, CONTEXT_CATALOG, CONTEXT_HEADLINE, METRICS_VERSION
 
 if TYPE_CHECKING:
     import polars as pl
@@ -38,6 +39,8 @@ SCALAR_METRICS = frozenset({"de_wilcoxon_nsig_spearman", "de_deseq2_nsig_spearma
 
 def headline_statistic(name: str) -> str:
     """Use the document's shape, not the row aggregation, for identity (design §6.5, #412)."""
+    if name in CONTEXT_CATALOG:
+        return CONTEXT_HEADLINE
     if CATALOG[name].derived is not None:
         return "ratio_of_sums"
     return "value" if name in SCALAR_METRICS else "mean"
@@ -45,23 +48,31 @@ def headline_statistic(name: str) -> str:
 
 def metric_axis(name: str) -> str | None:
     """Share axis names with the writer so constraint 11 catches renames (design §6.5)."""
+    if name in CONTEXT_CATALOG:
+        return CONTEXT_CATALOG[name].axis
     return "perturbation" if headline_statistic(name) == "mean" else None
 
 
 def metric_identity() -> dict:
     """Record every catalog shape for the CI and release checks (design §5.3, #412)."""
+    metrics = {}
+    for name in sorted(CATALOG.keys() | CONTEXT_CATALOG.keys()):
+        if name in CONTEXT_CATALOG:
+            spec = CONTEXT_CATALOG[name]
+            direction = spec.direction
+        else:
+            spec = CATALOG[name]
+            direction = spec.scoring.direction
+        metrics[name] = {
+            "version": spec.version,
+            "tolerance": spec.tolerance,
+            "statistic": headline_statistic(name),
+            "direction": direction,
+            "axis": metric_axis(name),
+        }
     return {
         "metrics_version": METRICS_VERSION,
-        "metrics": {
-            name: {
-                "version": CATALOG[name].version,
-                "tolerance": CATALOG[name].tolerance,
-                "statistic": headline_statistic(name),
-                "direction": CATALOG[name].scoring.direction,
-                "axis": metric_axis(name),
-            }
-            for name in sorted(CATALOG)
-        },
+        "metrics": metrics,
     }
 
 
@@ -240,6 +251,99 @@ def build_document(df: pl.DataFrame, facts: RunFacts, *, metrics: Sequence[str])
         "axes": {"perturbation": {**AXES["perturbation"], "labels": labels}}
                 if any("axis" in entry for entry in entries.values()) else {},
         "facets": deepcopy(FACETS),
+        "metrics": entries,
+    }
+    check_document(doc)
+    return doc
+
+
+def build_context_document(results: pl.DataFrame, breakdown: pl.DataFrame, *,
+                           contexts: Sequence[str], settings: Mapping) -> dict:
+    """Publish one threshold of context scores directly from the scorer's frames (§5).
+
+    Pair values are symmetric; unordered lookup preserves them when the input context
+    order differs from the document's sorted labels. No statistic is recomputed here.
+    """
+    from . import __version__
+    from .catalog_text import CONTEXT_AXES, CONTEXT_FACETS, CONTEXT_STATISTICS, metric_text
+
+    rows = {}
+    for row in results.iter_rows(named=True):
+        name = row["metric"]
+        if name not in CONTEXT_CATALOG or name in rows:
+            raise ValueError("results must have exactly one row per context metric")
+        rows[name] = row
+    if rows.keys() != CONTEXT_CATALOG.keys():
+        raise ValueError("results must have exactly one row per context metric")
+    etas = {row["eta"] for name, row in rows.items() if name.endswith("_snr")}
+    if len(etas) != 1 or None in etas or not math.isfinite(next(iter(etas))):
+        raise ValueError("results must have exactly one non-null SNR threshold")
+    eta = next(iter(etas))
+
+    labels = list(contexts)
+    _check_labels(labels, "contexts")
+    labels.sort()
+    pairs = list(combinations(labels, 2))
+    axis_keys = {"context": labels, "context_pair": [frozenset(pair) for pair in pairs]}
+    axis_labels = {"context": labels,
+                   "context_pair": [json.dumps(pair, ensure_ascii=False) for pair in pairs]}
+    values = {}
+    for row in breakdown.iter_rows(named=True):
+        name = row["metric"]
+        if name not in CONTEXT_CATALOG:
+            raise ValueError(f"breakdown.{name}: unknown context metric")
+        if row["eta"] != (eta if name.endswith("_snr") else None):
+            continue
+        axis = CONTEXT_CATALOG[name].axis
+        if row["axis"] != axis:
+            raise ValueError(f"breakdown.{name}: expected axis {axis!r}")
+        label = (frozenset((row["label"], row["label2"])) if axis == "context_pair"
+                 else row["label"])
+        if label not in axis_keys[axis]:
+            raise ValueError(f"breakdown.{name}: unknown label {label!r}")
+        key = name, label
+        if key in values:
+            raise ValueError(f"breakdown.{name}: duplicate row for {label!r}")
+        values[key] = _document_value(row["value"], f"metrics.{name}.values[{label!r}]")
+
+    entries = {}
+    for name, spec in CONTEXT_CATALOG.items():
+        row = rows[name]
+        text = metric_text(name)
+        headline = {"statistic": CONTEXT_HEADLINE, "direction": spec.direction}
+        for bound in ("min", "max"):
+            if getattr(text, bound) is not None:
+                headline[bound] = getattr(text, bound)
+        entry = {"version": spec.version, "headline": headline,
+                 "display_name": text.display_name, "description": text.description}
+        entry["facets"] = {"family": "context"}
+        value = _document_value(row["value"], f"metrics.{name}.statistics.value")
+        if value is None:
+            if not isinstance(row["reason"], str) or not row["reason"]:
+                raise ValueError(f"metrics.{name}: null value requires reason text")
+            entry["facets"]["reason"] = row["reason"]
+        entry["statistics"] = {"value": value}
+        if row["floor"] != spec.floor:
+            raise ValueError(f"metrics.{name}.statistics.floor: differs from catalog floor")
+        if spec.role != "reference":
+            for statistic in ("floor", "replicate"):
+                entry["statistics"][statistic] = _document_value(
+                    row[statistic], f"metrics.{name}.statistics.{statistic}")
+        entry["axis"] = spec.axis
+        entry["values"] = []
+        for label in axis_keys[spec.axis]:
+            if (name, label) not in values:
+                raise ValueError(f"breakdown.{name}: missing row for {label!r}")
+            entry["values"].append(values[name, label])
+        entries[name] = entry
+    doc = {
+        "schema_version": SCHEMA_VERSION,
+        "suite": {"name": SUITE_NAME, "version": __version__, "commit": suite_commit(),
+                  "settings": settings},
+        "statistics": deepcopy(CONTEXT_STATISTICS),
+        "axes": {axis: {**declaration, "labels": axis_labels[axis]}
+                 for axis, declaration in CONTEXT_AXES.items()},
+        "facets": deepcopy(CONTEXT_FACETS),
         "metrics": entries,
     }
     check_document(doc)

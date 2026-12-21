@@ -99,6 +99,7 @@ def test_mae_dispatch_unchanged(synthetic_pair):
     from cell_eval2.metrics import mae
     direct = mae(pred=pred, real=real, pert_col="target", control="non-targeting")
     df = compute_metrics(pred, real, metrics=["mae"], pert_col="target",
+                         expr_pseudobulk="group_sum",
                          control="non-targeting", input_type="lognorm")
     got = {row["perturbation"]: row["value"]
            for row in df.iter_rows(named=True) if row["metric"] == "expr_mae"}

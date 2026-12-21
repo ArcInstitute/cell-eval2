@@ -93,7 +93,7 @@ def test_score_piece_rejects_a_piece_whose_genes_disagree_with_the_reference(
     from cell_eval2.partition_inmem import build_reference, score_piece
 
     pred, real = synthetic_counts_pair
-    cfg = EvalConfig(metrics=["mae"], input_type="counts")
+    cfg = EvalConfig(expr_pseudobulk="group_sum", metrics=["mae"], input_type="counts")
     ref_dir = tmp_path / "ref"
     ref_dir.mkdir()
     # `comparator=` is REQUIRED here since #264 PR2 moved `expr_mae` (v1 `mae`) onto the

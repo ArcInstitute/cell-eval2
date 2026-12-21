@@ -3800,7 +3800,7 @@ def test_document_replay_checks_resolved_facts_before_cell_prechecks_and_referen
         assert (facts.config.pert_col, facts.config.control) == ("perturbation", "control")
         assert facts.labels == () and facts.config.target_sum is None
         assert facts.input_type_real == facts.input_type_pred == "counts"
-        assert facts.comparator == "bulk_lognorm" and facts.scoring_path == "streaming"
+        assert facts.comparator == "cell_mean_lognorm" and facts.scoring_path == "streaming"
         assert facts.de_backend_used
         if refuse:
             raise ValueError("replay refused")

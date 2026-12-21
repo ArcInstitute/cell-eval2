@@ -211,3 +211,11 @@ def graded_counts_real():
     obs = pd.DataFrame({"target": labels}, index=[f"c{i}" for i in range(X.shape[0])])
     var = pd.DataFrame(index=genes)
     return ad.AnnData(X=X, obs=obs, var=var)
+
+
+@pytest.fixture
+def make_context_testset():
+    """Independent count draws with shared, generic and interacting effects."""
+    from _edge_fixtures import context_testset
+
+    return context_testset

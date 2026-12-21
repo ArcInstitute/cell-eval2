@@ -23,7 +23,7 @@ from cell_eval2 import EvalConfig
 
 def _cfg(**kw):
     from cell_eval2.run import _resolve_config
-    base = dict(metrics=["expr_mae"], version="v2", device="cpu", control="ctrl",
+    base = dict(expr_pseudobulk="group_sum", metrics=["expr_mae"], version="v2", device="cpu", control="ctrl",
                 pert_col="target", input_type="counts", validate_input=False)
     return _resolve_config(EvalConfig(**{**base, **kw}), {})
 

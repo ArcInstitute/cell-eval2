@@ -418,6 +418,8 @@ MUTATIONS: dict[str, object] = {
     "gather_threads": 4,
     "target_gene_map": {"a": "b"},
     "bulk_target_sum": 20_000.0,
+    "expr_pseudobulk": "group_sum",
+    "cell_mean_target_sum": 25_000.0,
     "discrimination.distance": "l1",
     "discrimination.rank_denominator": "n",
     "discrimination.exclude_target_gene": False,
@@ -430,6 +432,7 @@ MUTATIONS: dict[str, object] = {
     "de.nan_lfc_policy": "keep",
     "de.auc_pval_floor": "clip",
     "de.auc_pval_floor_value": 0.5,
+    "de.lfc_nmae_clip": 8.0,
 }
 
 _CLASSIFIED_NON_CONTAINER = {name for name, e in FIELDS.items() if e["class"] != "container"}

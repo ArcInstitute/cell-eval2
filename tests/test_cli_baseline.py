@@ -66,7 +66,7 @@ def test_run_writes_run_meta_with_resolved_identity(synthetic_pair, tmp_path):
                   "comparator", "config_digest"):
         assert field in meta, field
     assert meta["resolved_device"] in ("cpu", "cuda")     # RESOLVED, never "auto"
-    assert meta["comparator"] == "lognorm"
+    assert meta["comparator"] == "cell_mean_lognorm"
 
 
 def test_score_detects_a_DIFFERENT_REFERENCE(synthetic_pair, real_path, tmp_path, caplog):
@@ -224,7 +224,7 @@ def test_baseline_writes_all_four_artifacts(real_path, tmp_path):
     assert meta["degenerate_metrics"] == []
     assert "config_digest" in meta
     assert "source_fingerprint" in meta
-    assert meta["comparator"] == "lognorm"
+    assert meta["comparator"] == "cell_mean_lognorm"
 
 
 def test_baseline_no_exclude_flag_is_recorded(real_path, tmp_path):

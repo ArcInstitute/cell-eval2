@@ -63,7 +63,7 @@ def test_compute_metrics_mass_ratio_is_one_at_a_nondefault_bulk_target(
     got = compute_metrics(
         pred,
         real,
-        config=EvalConfig(
+        config=EvalConfig(expr_pseudobulk="group_sum",
             metrics=["expr_real_mass_ratio"], bulk_target_sum=28_000.0, device="cpu",
         ),
     )
@@ -83,7 +83,7 @@ def test_compute_metrics_mass_ratio_uses_the_resolved_per_cell_target_on_lognorm
     got = compute_metrics(
         pred,
         real,
-        config=EvalConfig(
+        config=EvalConfig(expr_pseudobulk="group_sum",
             metrics=["expr_real_mass_ratio"], input_type="lognorm", target_sum=ts,
             device="cpu",
         ),
@@ -109,7 +109,7 @@ def test_score_piece_filters_real_side_diagnostic_rows_without_narrowing_the_rea
     # metric; isolate this row-filter test from machine GPU availability.
     monkeypatch.setattr(partition_inmem, "_resolve_backend", lambda _name: "gpudge")
     pred, real = synthetic_counts_pair
-    cfg = EvalConfig(metrics=["expr_real_mass_ratio", "pds_cosine"], device="cpu")
+    cfg = EvalConfig(expr_pseudobulk="group_sum", metrics=["expr_real_mass_ratio", "pds_cosine"], device="cpu")
     # ⚠️ The oracle bulks take `cfg.bulk_target_sum`, NOT a literal. `build_reference` and
     # `score_piece` below run off `cfg`, so a hard-coded target here would compare two
     # normalizations; it read 1e6 against a 5e4 cfg after #268 and passed only because this
@@ -229,7 +229,7 @@ def test_side_bulks_builds_bulk_lognorm_without_to_normalization(synthetic_count
 
     _pred, real = synthetic_counts_pair
     out = _side_bulks(
-        real, fp=None, store=None, norms=["bulk_lognorm"], cfg=EvalConfig(device="cpu"),
+        real, fp=None, store=None, norms=["bulk_lognorm"], cfg=EvalConfig(expr_pseudobulk="group_sum", device="cpu"),
         side="real",
     )
     assert set(out) == {"bulk_lognorm"}
@@ -269,7 +269,7 @@ def test_a_mixed_profile_gets_moments_only_where_they_are_needed(synthetic_count
     df = compute_metrics(
         pred,
         real,
-        config=EvalConfig(metrics=["pds_cosine", "expr_mse_unbiased"], device="cpu"),
+        config=EvalConfig(expr_pseudobulk="group_sum", metrics=["pds_cosine", "expr_mse_unbiased"], device="cpu"),
     )
     assert {"pds_cosine", "expr_mse_unbiased"} <= set(df["metric"].unique())
 
@@ -284,7 +284,7 @@ def test_pds_cosine_reads_the_bulk_lognorm_values_not_the_old_lognorm_bulk(
     from cell_eval2.run import compute_metrics
 
     pred, real = synthetic_counts_pair
-    cfg = EvalConfig(metrics=["pds_cosine"], device="cpu")
+    cfg = EvalConfig(expr_pseudobulk="group_sum", metrics=["pds_cosine"], device="cpu")
     got_df = compute_metrics(pred, real, config=cfg)
     got = dict(zip(got_df["perturbation"].to_list(), got_df["value"].to_list()))
 
@@ -329,7 +329,7 @@ def test_pds_cosine_reads_the_bulk_lognorm_values_not_the_old_lognorm_bulk(
 def _score_via(driver, pred, real, *, bulk_target_sum, tmp_path, monkeypatch):
     from cell_eval2.config import EvalConfig
 
-    cfg = EvalConfig(
+    cfg = EvalConfig(expr_pseudobulk="group_sum",
         metrics=["delta_mse"], device="cuda" if driver == "gpu" else "cpu",
         bulk_target_sum=bulk_target_sum,
     )
@@ -469,7 +469,7 @@ def test_lognorm_fallback_is_resolved_stamped_and_rejected_by_a_counts_baseline(
     target_sum = 28_118.0
     pred = _per_cell_lognorm(pred_counts, target_sum)
     real = _per_cell_lognorm(real_counts, target_sum)
-    log_cfg = EvalConfig(
+    log_cfg = EvalConfig(expr_pseudobulk="group_sum",
         metrics=["delta_mse"], input_type="lognorm", target_sum=target_sum, device="cpu",
     )
 
@@ -494,7 +494,7 @@ def test_lognorm_fallback_is_resolved_stamped_and_rejected_by_a_counts_baseline(
     assert user_meta["comparator"] == "lognorm"
     write_json_meta(user_meta, user_dir / "run_meta.json")
 
-    counts_cfg = EvalConfig(metrics=["delta_mse"], input_type="counts", device="cpu")
+    counts_cfg = EvalConfig(expr_pseudobulk="group_sum", metrics=["delta_mse"], input_type="counts", device="cpu")
     baseline = build_generic_baseline(
         real_counts,
         config=counts_cfg,
@@ -527,8 +527,8 @@ def test_a_warm_cache_is_not_reused_across_bulk_target_sums(
 
     _pred, real = synthetic_counts_pair
     inmem_cache = tmp_path / "inmem-cache"
-    cfg_a = EvalConfig(cache_real=str(inmem_cache), bulk_target_sum=1e6, device="cpu")
-    cfg_b = EvalConfig(cache_real=str(inmem_cache), bulk_target_sum=28_000.0, device="cpu")
+    cfg_a = EvalConfig(expr_pseudobulk="group_sum", cache_real=str(inmem_cache), bulk_target_sum=1e6, device="cpu")
+    cfg_b = EvalConfig(expr_pseudobulk="group_sum", cache_real=str(inmem_cache), bulk_target_sum=28_000.0, device="cpu")
     warm = _side_bulks(
         real, fp="fp", store=CacheStore(str(inmem_cache)), norms=["bulk_lognorm"],
         cfg=cfg_a, side="real",
@@ -542,8 +542,8 @@ def test_a_warm_cache_is_not_reused_across_bulk_target_sums(
     shad = tmp_path / "warm.shad"
     write_sharded(real, shad, group_by="target", reference="non-targeting")
     shard_cache = tmp_path / "shard-cache"
-    shard_a = EvalConfig(cache_real=str(shard_cache), bulk_target_sum=1e6, device="cpu")
-    shard_b = EvalConfig(
+    shard_a = EvalConfig(expr_pseudobulk="group_sum", cache_real=str(shard_cache), bulk_target_sum=1e6, device="cpu")
+    shard_b = EvalConfig(expr_pseudobulk="group_sum",
         cache_real=str(shard_cache), bulk_target_sum=28_000.0, device="cpu",
     )
     shard_warm = _real_reference(
@@ -567,7 +567,7 @@ def test_compute_metrics_serves_expr_moments_through_the_cpu_in_memory_path(
     from cell_eval2.run import _side_bulks
 
     real, _ = synthetic_counts_pair
-    cfg = EvalConfig(version="v2", input_type="counts", device="cpu")
+    cfg = EvalConfig(expr_pseudobulk="group_sum", version="v2", input_type="counts", device="cpu")
     out, moments = _side_bulks(real, fp=None, store=None, norms=["bulk_lognorm"],
                                moment_norms={"bulk_lognorm"}, cfg=cfg, side="real")
     perts, means = out["bulk_lognorm"]          # NOT (perts, moments) -- rev 1's bug
@@ -768,7 +768,7 @@ def _jk_by_driver(tmp_path, adata, *, device="cpu"):
     # the default would compare two different target sums and report it as a driver
     # disagreement. That is exactly what #268's 1e6 -> 5e4 move did to this test. The constant
     # is arbitrary -- what this test asserts is that the drivers AGREE at whatever it is.
-    cfg = EvalConfig(
+    cfg = EvalConfig(expr_pseudobulk="group_sum",
         version="v2", input_type="counts", device=device, pert_col="target",
         bulk_target_sum=1e6,
     )

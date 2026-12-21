@@ -20,7 +20,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from ._cell_archive import cell_group_spans, cell_reference_row_count
-from .moments import DEFAULT_BULK_TARGET_SUM
+from .moments import DEFAULT_CELL_MEAN_TARGET_SUM, DEFAULT_BULK_TARGET_SUM
 from ._threads import resolve_gather_threads
 
 
@@ -189,7 +189,8 @@ def iter_cell_groups(store, labels, *, gather_threads: int = -1):
 def cell_pseudobulk(store, *, pert_col, norms, target_sum, noise=None, device="cpu",
                     with_median_umi=False, gather_threads: int = -1, with_moments=False,
                     per_gene_jk=False,
-                    bulk_target_sum: float = DEFAULT_BULK_TARGET_SUM):
+                    bulk_target_sum: float = DEFAULT_BULK_TARGET_SUM,
+                    cell_mean_target_sum: float = DEFAULT_CELL_MEAN_TARGET_SUM):
     """Memory-bounded per-perturbation pseudobulk over a cell archive. Reuses the frozen
     ``streaming_bulk`` accumulators verbatim (per-group means match the materialize path to
     ~1e-9 relative — see the module docstring), so the only new code is sourcing blocks from
@@ -254,12 +255,14 @@ def cell_pseudobulk(store, *, pert_col, norms, target_sum, noise=None, device="c
                                            with_moments=with_moments,
                                            per_gene_jk=per_gene_jk,
                                            bulk_target_sum=bulk_target_sum,
+                                           cell_mean_target_sum=cell_mean_target_sum,
                                            make_blocks=make_blocks)
     else:
         result = _streaming_pseudobulk_cpu(blocks, perts, P, G, norms, target_sum,
                                            with_moments=with_moments,
                                            per_gene_jk=per_gene_jk,
                                            bulk_target_sum=bulk_target_sum,
+                                           cell_mean_target_sum=cell_mean_target_sum,
                                            make_blocks=make_blocks)
     out, moments = result if with_moments else (result, None)
     extras = []

@@ -237,8 +237,8 @@ def test_side_cache_params_include_validation_flags(tmp_path, synthetic_counts_p
 def test_pseudobulk_cache_cold_warm_equivalence(tmp_path, synthetic_pair):
     pred, real = synthetic_pair
     cr, cp = str(tmp_path / "r"), str(tmp_path / "p")
-    base = dict(metrics=["mae"], pert_col="target", control="non-targeting",
-                input_type="lognorm")
+    base = dict(expr_pseudobulk="group_sum", metrics=["mae"], pert_col="target",
+                control="non-targeting", input_type="lognorm")
     df_nocache = compute_metrics(pred, real, **base)
     cfg = EvalConfig(cache_real=cr, cache_pred=cp, **base)
     df_cold = compute_metrics(pred, real, config=cfg)
@@ -507,7 +507,7 @@ def test_precompute_real_then_pair_run_skips_real(tmp_path, synthetic_pair):
     cr, cp = str(tmp_path / "r"), str(tmp_path / "p")
 
     precompute_cache(str(rp), side="real",
-                     config=EvalConfig(metrics=["mae"], cache_real=cr, cache_pred=cp,
+                     config=EvalConfig(expr_pseudobulk="group_sum", metrics=["mae"], cache_real=cr, cache_pred=cp,
                                        input_type="lognorm"), comparator="lognorm")
     assert list((tmp_path / "r").glob("pseudobulk_lognorm*.npz"))
 
@@ -517,7 +517,7 @@ def test_precompute_real_then_pair_run_skips_real(tmp_path, synthetic_pair):
     run._materialize = lambda src: materialized.append(src) or orig(src)
     try:
         df = compute_metrics(pred, str(rp),
-                             config=EvalConfig(metrics=["mae"], cache_real=cr, cache_pred=cp,
+                             config=EvalConfig(expr_pseudobulk="group_sum", metrics=["mae"], cache_real=cr, cache_pred=cp,
                                                input_type="lognorm"))
     finally:
         run._materialize = orig

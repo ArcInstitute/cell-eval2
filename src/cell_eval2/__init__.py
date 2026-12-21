@@ -8,6 +8,7 @@ from .cellstream import cell_archive_input_type, effective_input_type_cell, scor
 from .config import DiscriminationParams, EvalConfig, FilterParams
 from .run import aggregate_metrics, aggregate_metrics_wide, compute_metrics, precompute_cache
 from .baseline import BaselineResult, build_generic_baseline
+from .prep import normalized_group_means
 from .score import score_metrics
 from .settings import facts_checker, settings_to_config
 from .h5ad_manifest import MemBudget, ScoreResult, score_h5ad_manifest
@@ -42,6 +43,7 @@ __all__ = [
     "effective_input_type_cell",
     "facts_checker",
     "fingerprint_ground_truth_cell_archive",
+    "normalized_group_means",
     "precompute_cache",
     "score_metrics",
     "score_cellstream",

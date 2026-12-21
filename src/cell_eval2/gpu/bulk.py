@@ -14,6 +14,8 @@
 ``device="cuda"`` accumulates on cupy (``xp.add.at`` over CSR coordinates, fp64
 accumulators cast to fp32 at finalize); ``device="cpu"`` runs the identical accumulation
 on numpy. The work is over nonzeros (CSR coordinates), never a dense ``n_cells*n_genes``.
+The per-cell totals and the ``cell_mean_lognorm`` sums are added in a fixed order instead
+(:mod:`.ordered`, D41 a): cupy's atomic adds are exact for integer sums, not for fractions.
 """
 
 from __future__ import annotations
@@ -21,9 +23,12 @@ from __future__ import annotations
 import numpy as np
 
 from . import _to_device, resolve_device, xp_for
-from ..moments import DEFAULT_BULK_TARGET_SUM
+from .ordered import cupy_row_sums, ordered_add_at
+from ..moments import (DEFAULT_CELL_MEAN_TARGET_SUM, DEFAULT_BULK_TARGET_SUM,
+                       PSEUDOBULK_COMPARATORS, cell_fractions, cell_mean_means,
+                       cell_mean_jackknife_update, cell_mean_jackknife_finalize)
 
-_ALLOWED = ("counts", "normalized", "lognorm", "bulk_lognorm")
+_ALLOWED = ("counts", "normalized", "lognorm", "bulk_lognorm", "cell_mean_lognorm")
 
 # Each `update` H2D transfer of ``Xr.data`` / ``Xr.indices`` is staged through a pinned
 # (page-locked) host buffer, which cupy's pool rounds up to a power of two. On Linux 6.11 pinning
@@ -76,6 +81,9 @@ def _bincount(xp, idx, *, minlength, weights=None):
     either way, both floor to numeric ones, and the division converges to the same fp64
     quotient — which is then indexed by an empty ``row_of_nnz``, so no value survives into
     ``data_cpm``.
+
+    Since D41 a the weighted form serves the CPU device only (:func:`_row_sums`); on cupy the
+    per-cell totals come from :func:`.ordered.cupy_row_sums`, which has no empty-input failure.
     """
     if idx.size == 0:
         dtype = xp.float64 if weights is not None else xp.intp
@@ -85,11 +93,25 @@ def _bincount(xp, idx, *, minlength, weights=None):
     return xp.bincount(idx, weights=weights, minlength=minlength)
 
 
+def _row_sums(xp, data, indptr, row_of_nnz, n_rows):
+    """``[n_rows]`` float64: each row's stored values summed in stored order from 0.0.
+
+    numpy arrays take the weighted :func:`_bincount` (sequential per bin; #162's empty guard,
+    pinned by the #183 CPU tests). cupy arrays take :func:`.ordered.cupy_row_sums`, one thread
+    per row: cupy's weighted ``bincount`` adds a row's values by atomics, so a fractional row's
+    total varied in its last digits from run to run (D41 a). Integer counts sum exactly either way.
+    """
+    if isinstance(data, np.ndarray):
+        return _bincount(xp, row_of_nnz, weights=data, minlength=n_rows)
+    return cupy_row_sums(data, indptr)
+
+
 class GroupedMeanAccumulator:
     """Streaming per-group column means for one or more normalizations, on a ``device``."""
 
     def __init__(self, n_groups, n_genes, *, normalizations, target_sum, device="auto",
-                 with_moments=False, bulk_target_sum: float = DEFAULT_BULK_TARGET_SUM):
+                 with_moments=False, bulk_target_sum: float = DEFAULT_BULK_TARGET_SUM,
+                 cell_mean_target_sum: float = DEFAULT_CELL_MEAN_TARGET_SUM):
         norms = list(normalizations)
         bad = [n for n in norms if n not in _ALLOWED]
         if bad:
@@ -115,6 +137,11 @@ class GroupedMeanAccumulator:
                 f"bulk_target_sum must be a positive finite float, got {bulk_target_sum!r}"
             )
         self.bulk_target_sum = float(bulk_target_sum)
+        if "cell_mean_lognorm" in norms and (
+                isinstance(cell_mean_target_sum, bool)
+                or not np.isfinite(cell_mean_target_sum) or cell_mean_target_sum <= 0):
+            raise ValueError(f"cell_mean_target_sum must be a positive finite float, got {cell_mean_target_sum!r}")
+        self.cell_mean_target_sum = float(cell_mean_target_sum)
         self.device = resolve_device(device)
         xp = xp_for(self.device)
         self._xp = xp
@@ -167,7 +194,7 @@ class GroupedMeanAccumulator:
             else:
                 self._accumulate_block(_csr_row_block(Xr, start, stop), group_idx[start:stop])
 
-    def _row_chunks(self, Xr):
+    def _row_chunks(self, Xr, *, data_itemsize=None, chunk=None):
         """Yield contiguous ``(start, stop)`` row ranges whose pinned H2D footprint
         (``nnz * max(data.itemsize, indices.itemsize)``) stays within the byte budget. A lone
         row that already exceeds the budget is emitted alone (never split); in practice a single
@@ -176,11 +203,17 @@ class GroupedMeanAccumulator:
         if n_cells == 0:
             return
         indptr = Xr.indptr
-        itemsize = max(Xr.data.itemsize, Xr.indices.itemsize)
+        itemsize = max(data_itemsize or Xr.data.itemsize, Xr.indices.itemsize)
         max_nnz = max(1, _PINNED_H2D_BUDGET_BYTES // itemsize)
         start = 0
         while start < n_cells:
             stop = int(np.searchsorted(indptr, int(indptr[start]) + max_nnz, side="right")) - 1
+            if chunk is not None:
+                # The second pass transfers row pointers and intp group codes too.
+                # Empty rows consume no nnz budget but still consume this metadata.
+                metadata_width = max(Xr.indptr.itemsize, np.dtype(np.intp).itemsize)
+                max_rows = max(1, _PINNED_H2D_BUDGET_BYTES // metadata_width - 1)
+                stop = min(stop, start + chunk, start + max_rows)
             if stop <= start:
                 stop = start + 1  # a single row always proceeds (cannot be split)
             yield start, stop
@@ -213,22 +246,23 @@ class GroupedMeanAccumulator:
             _add_at(xp, self._acc["counts"], (grp_of_nnz, indices), data)
             if self._sumsq is not None:
                 _add_at(xp, self._sumsq["counts"], grp_of_nnz, data * data)
-        if "normalized" in self._acc or "lognorm" in self._acc:
+        if any(n in self._acc for n in ("normalized", "lognorm", "cell_mean_lognorm")):
             # Per-cell library size via a row-isolated segment-sum over the already-transferred
-            # `data` (bincount weighted by the per-nonzero row index) -- computed on the device,
-            # so no host scipy Xr.sum(axis=1) and no libs H2D copy back. Lever 2A: that host row-sum
-            # was the single largest phase of pred_pseudobulk at scale (~49%, 87 s over 56 blocks
-            # on the 36e9-nnz CCL_2 pred); a weighted bincount over the resident `data` is ~11x
-            # faster on an H100 (measured), and the feared GPU atomic contention does not
-            # materialize for the sorted, high-repetition row indices here. bincount sums each
-            # row's nonzeros into its OWN bin, so for integer counts (an fp64 sum of ints < 2^53 is
+            # `data` -- computed on the device, so no host scipy Xr.sum(axis=1) and no libs H2D
+            # copy back. Lever 2A: that host row-sum was the single largest phase of
+            # pred_pseudobulk at scale (~49%, 87 s over 56 blocks on the 36e9-nnz CCL_2 pred); a
+            # weighted bincount over the resident `data` was ~11x faster on an H100 (measured).
+            # `_row_sums` keeps that weighted `_bincount` for the CPU device and gives cupy one
+            # thread per row instead (D41 a): cupy's bincount adds by atomics, which left a
+            # fractional row's total varying in its last digits run to run. Either way each row
+            # sums into its OWN slot, so for integer counts (an fp64 sum of ints < 2^53 is
             # order-independent) it is byte-identical to scipy Xr.sum(axis=1, dtype=float64), and,
             # unlike a cumsum-diff prefix sum, it keeps a NaN/inf confined to its own row -- the
             # per-row semantics the CPM/lognorm scatter and the scale-limit gate depend on.
-            # `_bincount`, not `xp.bincount`: with `nnz == 0` (an all-zero input block, which a
-            # real submission produced) `row_of_nnz` is empty and cupy raises before `libs` is
-            # even bound, so the `if libs.size` guard below could never run (issue #162).
-            libs = _bincount(xp, row_of_nnz, weights=data, minlength=n_cells)
+            # `_bincount`, not `xp.bincount`, on the CPU device: with `nnz == 0` (an all-zero input
+            # block, which a real submission produced) `row_of_nnz` is empty, and cupy's bincount
+            # raised there before `libs` was even bound (issue #162); the #183 tests pin the guard.
+            libs = _row_sums(xp, data, indptr, row_of_nnz, n_cells)
             if libs.size:
                 # Reuse these per-cell totals for the scale-limit gate (run._check_scale_limit_once):
                 # track the running max, taken BEFORE the ==0->1.0 floor. float(libs.max()) pulls a
@@ -245,6 +279,20 @@ class GroupedMeanAccumulator:
             # device (no boolean-mask setitem, which on cupy syncs + allocs mask-index arrays).
             # Byte-identical -- leaves nonzero and NaN entries untouched (NaN == 0 is False).
             libs = xp.where(libs == 0, libs.dtype.type(1.0), libs)
+            if "cell_mean_lognorm" in self._acc:
+                fractions = data / libs[row_of_nnz]
+                # Fixed order (D41 a): each (group, gene) adds its fractions one at a time in row
+                # order, continuing from the accumulator, so a run repeats bit for bit and a
+                # partial equals the whole. cupy's atomic add.at did neither for fractions.
+                ordered_add_at((grp_of_nnz, indices), (self._acc["cell_mean_lognorm"], fractions))
+                if self._sumsq is not None:
+                    # Per-cell partials, then one add per cell: a one-group block summed by a
+                    # single thread over every stored value would serialize the whole block.
+                    ordered_add_at(group, (self._sumsq["cell_mean_lognorm"],
+                                           _row_sums(xp, fractions * fractions, indptr,
+                                                     row_of_nnz, n_cells)))
+            if "normalized" not in self._acc and "lognorm" not in self._acc:
+                return
             data_cpm = data * (self.target_sum / libs)[row_of_nnz]
             if "normalized" in self._acc:
                 _add_at(xp, self._acc["normalized"], (grp_of_nnz, indices), data_cpm)
@@ -272,6 +320,8 @@ class GroupedMeanAccumulator:
                 scale[ok] = self.bulk_target_sum / totals[ok]
                 # Transform on-device so the [P, G] matrix crosses to host only once.
                 means = self._xp.log1p(sums * scale[:, None])
+            elif n == "cell_mean_lognorm":
+                means = cell_mean_means(self._acc[n], self._counts, self.cell_mean_target_sum, xp=self._xp)
             else:
                 means = self._acc[n] / denom[:, None]  # NO expm1 on lognorm
             host = means.get() if hasattr(means, "get") else np.asarray(means)
@@ -300,6 +350,56 @@ class GroupedMeanAccumulator:
         return {n: (counts.copy(), _host(self._sumsq[_moment_key(n)])) for n in self.norms}
 
     def jackknife(self, make_blocks, *, chunk=512, per_gene=False):
+        """Run each requested pseudobulk's delete-one pass over fresh blocks."""
+        if chunk < 1:
+            raise ValueError("chunk must be positive")
+        if not any(n in PSEUDOBULK_COMPARATORS for n in self.norms):
+            if per_gene:
+                raise ValueError("jackknife(per_gene=True) needs 'bulk_lognorm' or 'cell_mean_lognorm'")
+            self._jk_by_norm, self._jk_gene_by_norm = {}, {}
+            return
+        if self._sumsq is None:
+            raise ValueError("pseudobulk jackknife requires with_moments=True")
+        self._jk_by_norm, self._jk_gene_by_norm = {}, {}
+        if "bulk_lognorm" in self.norms:
+            self._bulk_jackknife(make_blocks, chunk=chunk, per_gene=per_gene)
+        if "cell_mean_lognorm" in self.norms:
+            self._cell_mean_jackknife(make_blocks, chunk=chunk, per_gene=per_gene)
+
+    def _cell_mean_jackknife(self, make_blocks, *, chunk, per_gene):
+        from ..streaming_bulk import _csr_row_block
+        if self.device == "cuda":
+            from cupyx.scipy.sparse import csr_matrix
+        else:
+            from scipy.sparse import csr_matrix
+        xp = self._xp
+        sums = self._acc["cell_mean_lognorm"]
+        s1, s2 = xp.zeros_like(sums), xp.zeros_like(sums)
+        seen = 0
+        for X, codes in make_blocks():
+            Xr = X.tocsr()
+            codes = np.asarray(codes, dtype=np.intp)
+            # Fractions transfer at fp64 width even when the stored counts are fp32.
+            for start, stop in self._row_chunks(Xr, data_itemsize=8, chunk=chunk):
+                F = cell_fractions(_csr_row_block(Xr, start, stop))
+                device_f = csr_matrix((_to_device(xp, F.data), _to_device(xp, F.indices),
+                                       _to_device(xp, F.indptr)), shape=F.shape)
+                groups = _to_device(xp, codes[start:stop])
+                seen += cell_mean_jackknife_update(s1, s2, device_f, groups, sums,
+                                                   self._counts, self.cell_mean_target_sum, xp=xp)
+        def host(a):
+            return np.asarray(a.get() if hasattr(a, "get") else a, dtype=np.float64)
+        want = int(host(self._counts).sum())
+        if seen != want:
+            raise ValueError(f"the jackknife second pass saw {seen} cells where the first pass counted "
+                             f"{want}. make_blocks() must return a FRESH iterator over the SAME cells.")
+        result = cell_mean_jackknife_finalize(s1, s2, self._counts, per_gene=per_gene, xp=xp)
+        jk, gene = result if per_gene else (result, None)
+        self._jk_by_norm["cell_mean_lognorm"] = host(jk)
+        if per_gene:
+            self._jk_gene_by_norm["cell_mean_lognorm"] = host(gene)
+
+    def _bulk_jackknife(self, make_blocks, *, chunk=512, per_gene=False):
         """Run the bulk-lognorm delete-one second pass over fresh ``(X, codes)`` blocks.
 
         ``per_gene`` additionally keeps ``q_pg = ((n-1)/n) * (s2 - s1^2/n)_g``, readable through

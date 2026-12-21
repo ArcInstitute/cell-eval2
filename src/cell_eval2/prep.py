@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import math
+
 import anndata as ad
 import numpy as np
+import pandas as pd
 from scipy.sparse import issparse
 
-from .moments import GroupMoments, jackknife_correction, jackknife_per_gene
+from .moments import (DEFAULT_CELL_MEAN_TARGET_SUM, GroupMoments, jackknife_correction,
+                      jackknife_per_gene, group_fraction_sums, cell_mean_means,
+                      cell_mean_jackknife)
 
 
 def _group_row_index(labels: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -531,3 +536,74 @@ def delta(
     ctrl = means[hits[0]]
     mask = perts != control
     return perts[mask], means[mask] - ctrl
+
+
+def _cell_mean_sums(adata, pert_col, input_type):
+    labels = adata.obs[pert_col].to_numpy().astype(str)
+    perts, order, bounds = _group_row_index(labels)
+    codes = np.empty(adata.n_obs, dtype=np.intp)
+    for p in range(perts.size):
+        codes[order[bounds[p]:bounds[p + 1]]] = p
+    sums, counts, sumsq = group_fraction_sums(adata.X, codes, perts.size, input_type=input_type)
+    return perts, codes, sums, counts, sumsq
+
+
+def pseudobulk_cell_mean(adata, pert_col, *, cell_mean_target_sum, input_type):
+    """fp64 cell-first pseudobulk over the submitted panel (§4.1)."""
+    perts, _, sums, counts, _ = _cell_mean_sums(adata, pert_col, input_type)
+    return perts, cell_mean_means(sums, counts, cell_mean_target_sum)
+
+
+def pseudobulk_cell_mean_with_moments(adata, pert_col, *, cell_mean_target_sum, input_type,
+                                      per_gene_jk=False):
+    perts, codes, sums, counts, sumsq = _cell_mean_sums(adata, pert_col, input_type)
+    result = cell_mean_jackknife(adata.X, codes, perts.size, sums, counts, cell_mean_target_sum,
+                                 input_type=input_type, per_gene=per_gene_jk)
+    jk, jk_gene = result if per_gene_jk else (result, None)
+    return (perts, cell_mean_means(sums, counts, cell_mean_target_sum),
+            GroupMoments(perts, counts, sumsq, jk, jk_gene))
+
+
+def normalized_group_means(adata: ad.AnnData, groupby: str, *,
+                           target_sum: float = DEFAULT_CELL_MEAN_TARGET_SUM,
+                           input_type: str = "counts") -> pd.DataFrame:
+    """Per-group means of normalized cells: the linear profiles behind the ``cell_mean`` pseudobulk.
+
+    For each group ``p`` of ``adata.obs[groupby]`` and each gene ``g``, returns
+    ``target_sum * mean over cells c in p of y[c, g] / L[c]``, where ``y`` is ``adata.X``
+    (``input_type="counts"``) or ``expm1(adata.X)`` (``"lognorm"``) and ``L[c]`` is cell ``c``'s
+    total of ``y`` over every gene in ``adata``. A zero-library cell contributes zeros and still
+    counts in its group. Computed in float64 by the same kernel as the v2 expression metrics:
+    ``np.log1p`` of the result equals their ``cell_mean`` pseudobulk at
+    ``cell_mean_target_sum=target_sum``.
+
+    Use it to build mean baselines in the metrics' space and to check them. Run on a
+    baseline's own cells, it returns their normalized means, to compare with the target means:
+    a baseline that tiles a target profile at any positive depths reproduces it up to
+    floating-point rounding (about 1e-5 relative if the cells are stored as float32), one that
+    resamples cells only in expectation. A group with zero-library cells has a profile summing
+    to less than ``target_sum``, which cells with positive library sizes cannot reproduce.
+    ``L[c]`` depends on the gene panel, so run it on the genes that are scored.
+
+    Returns a float64 DataFrame with one row per group, labelled by the group labels as
+    strings in sorted order (index name ``groupby``), and one column per ``adata.var_names``.
+    """
+    if groupby not in adata.obs.columns:
+        raise KeyError(f"adata.obs has no column {groupby!r}")
+    if adata.obs[groupby].isna().any():
+        raise ValueError(f"adata.obs[{groupby!r}] has missing labels; label or drop those cells")
+    if input_type not in ("counts", "lognorm"):
+        raise ValueError(f"input_type must be 'counts' or 'lognorm', got {input_type!r}")
+    try:  # EvalConfig's rule for `cell_mean_target_sum`: no bools, strings or None.
+        valid = (not isinstance(target_sum, bool) and math.isfinite(target_sum)
+                 and target_sum > 0)
+    except (TypeError, ValueError):
+        valid = False
+    if not valid:
+        raise ValueError(f"target_sum must be a positive finite float, got {target_sum!r}")
+    target_sum = float(target_sum)
+    groups, _, sums, counts, _ = _cell_mean_sums(adata, groupby, input_type)
+    # The metrics' expression (`cell_mean_means`) before its log1p, so log1p of this is exact.
+    means = target_sum * sums / counts[:, None]
+    return pd.DataFrame(means, index=pd.Index(groups, name=groupby),
+                        columns=adata.var_names.copy())

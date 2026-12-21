@@ -392,7 +392,8 @@ def test_build_saves_pred_when_asked(synthetic_pair, tmp_path):
     import anndata as ad
     _, real = synthetic_pair
     out = tmp_path / "baseline_pred.h5ad"
-    res = build_generic_baseline(real, config=_cfg(), save_pred=str(out), emit="tile")
+    res = build_generic_baseline(real, config=_cfg(expr_pseudobulk="group_sum"),
+                                 save_pred=str(out), emit="tile")
     assert out.exists()
     saved = ad.read_h5ad(out)
     assert saved.shape == real.shape

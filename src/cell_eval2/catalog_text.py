@@ -29,7 +29,7 @@ class MetricText:
 
 
 FAMILIES = ("expr", "delta", "pds", "overlap", "significance", "lfc", "direction",
-            "agreement", "covariance")
+            "agreement", "covariance", "context")
 
 
 def text_key(name: str) -> str:
@@ -298,7 +298,7 @@ METRIC_TEXT: dict[str, MetricText] = {
     ),
     'lfc_nmae': MetricText(
         display_name='LFC normalized MAE',
-        description="Mean absolute error between the predicted and real log2 fold changes over the real significant DE genes with a finite real log2 fold change, except the perturbation's own, divided by the mean absolute real log2 fold change; no value when fewer than 10 such genes remain or all their real log2 fold changes are 0.",
+        description="Mean absolute error between the predicted and real log2 fold changes over the real significant DE genes with a finite real log2 fold change, except the perturbation's own, divided by the mean absolute real log2 fold change; no value when fewer than 10 such genes remain or all their real log2 fold changes are 0; each log2 fold change is first clipped to ±de.lfc_nmae_clip (default 5; off under vcc2026).",
         family='lfc',
         min=0.0,
         max=None,
@@ -464,6 +464,69 @@ METRIC_TEXT: dict[str, MetricText] = {
         min=-1.0,
         max=1.0,
     ),
+    'context_slope': MetricText(
+        display_name='Context-specific response reproduced',
+        description="Share of the real context-specific response that the prediction reproduces: the noise-corrected regression slope of the predicted on the real target × context interaction (each context's target responses after removing that context's average response and the response all contexts share), over every target and every gene except the panel's target genes; 0 is no skill, a split-half replicate of the real data scores about 1, and an exaggerated prediction scores above 1; no value when no gene is left outside the panel's target genes, the real interaction's noise-corrected energy is not positive, or the predicted interaction is not finite.",
+        family='context',
+        min=None,
+        max=None,
+    ),
+    'context_rho': MetricText(
+        display_name='Context-specific response, cosine',
+        description='Noise-corrected cosine between the predicted and real target × context interactions over the entries of context_slope; 0 is no skill; no value when context_slope has none.',
+        family='context',
+        min=None,
+        max=None,
+    ),
+    'context_amp': MetricText(
+        display_name='Context-specific response, amplitude',
+        description="Size of the predicted target × context interaction relative to the real one's noise-corrected size over the entries of context_slope; 1 is the right size and a prediction without interaction scores 0; no value when context_slope has none.",
+        family='context',
+        min=0.0,
+        max=None,
+    ),
+    'context_slope_snr': MetricText(
+        display_name='Context-specific response reproduced, high SNR',
+        description='context_slope over the high-SNR entries only: the target–gene entries that in at least one context have a real signal fraction of at least snr_eta and a real control expression above snr_cpm counts per million; no value also when no entry passes.',
+        family='context',
+        min=None,
+        max=None,
+    ),
+    'context_rho_snr': MetricText(
+        display_name='Context-specific response, cosine, high SNR',
+        description='context_rho over the high-SNR entries of context_slope_snr; no value when context_slope_snr has none.',
+        family='context',
+        min=None,
+        max=None,
+    ),
+    'context_amp_snr': MetricText(
+        display_name='Context-specific response, amplitude, high SNR',
+        description='context_amp over the high-SNR entries of context_slope_snr; no value when context_slope_snr has none.',
+        family='context',
+        min=0.0,
+        max=None,
+    ),
+    'context_dda': MetricText(
+        display_name='Discordant direction accuracy',
+        description="Accuracy of the predicted direction on the discordant real DE entries: the target–gene entries that, in both contexts of a context pair, have p_adj below de.p_adj_threshold and a finite fold change at least de.min_abs_log2fc in size, with opposite signs in the two contexts, except each target's own gene; an entry scores the mean over its two contexts of 1 for the right predicted sign, 0.5 for no predicted change and 0 otherwise, pooled over all context pairs by entry count; chance is 0.5; no value when no context pair has such an entry.",
+        family='context',
+        min=0.0,
+        max=1.0,
+    ),
+    'context_share': MetricText(
+        display_name='Context-specific share of the response',
+        description="Share of the real target-specific response that differs between contexts: the noise-corrected energy of the target × context interaction divided by that of the target responses after removing each context's average response; a property of the real data, the same for every prediction on a test set; no value when no gene is left outside the panel's target genes or the noise-corrected energy of the target responses is not positive.",
+        family='context',
+        min=None,
+        max=None,
+    ),
+    'context_xcos': MetricText(
+        display_name='Cross-context response cosine',
+        description="Mean over the context pairs of the noise-corrected cosine between the two contexts' real target responses, each after removing its context's average response; a property of the real data, the same for every prediction on a test set; no value when no gene is left outside the panel's target genes or a context's noise-corrected target energy is not positive.",
+        family='context',
+        min=None,
+        max=None,
+    ),
 }
 
 STATISTICS: dict[str, dict] = {
@@ -533,5 +596,45 @@ FACETS: dict[str, dict] = {
     'de_method': {
         'display_name': 'DE method',
         'description': 'The differential-expression test that produced the DE tables.',
+    },
+}
+
+CONTEXT_STATISTICS: dict[str, dict] = {
+    'value': {
+        'display_name': 'Value',
+        'description': "The metric's value over the whole test set of the scoring call: all its contexts, or all its context pairs.",
+        'combine': 'mean',
+    },
+    'floor': {
+        'display_name': 'Floor',
+        'description': "The metric's value for a prediction without skill, from its definition: 0, or 0.5 for the direction accuracy.",
+        'combine': 'mean',
+    },
+    'replicate': {
+        'display_name': 'Split-half replicate',
+        'description': "The mean of the metric's two values when one half of each context's real cells is scored as the prediction against the other half and the other way round: a half-depth reference value of the real data, not a ceiling.",
+        'combine': 'mean',
+    },
+}
+
+CONTEXT_AXES: dict[str, dict] = {
+    'context': {
+        'display_name': 'Context',
+        'description': 'One context (cell line) of the test set, named as in the scoring call.',
+    },
+    'context_pair': {
+        'display_name': 'Context pair',
+        'description': 'One pair of contexts of the test set, written as a JSON array of the two context names in sorted order.',
+    },
+}
+
+CONTEXT_FACETS: dict[str, dict] = {
+    'family': {
+        'display_name': 'Family',
+        'description': 'The topic group of the metric.',
+    },
+    'reason': {
+        'display_name': 'Missing-value reason',
+        'description': "Why the metric's value is null, as the scorer reports it.",
     },
 }

@@ -129,7 +129,7 @@ def test_the_pseudobulk_cannot_tell_but_the_cells_can(panels):
     penalise a prediction with no gene-gene structure against one with the real structure
     (both are the same per-gene marginals), while `cell_cov_corr` goes from ~0.97 to ~0.0.
     """
-    cfg = EvalConfig(metrics=["expr_mae", "cell_cov_corr", "cell_cov_eig_ratio"],
+    cfg = EvalConfig(expr_pseudobulk="group_sum", metrics=["expr_mae", "cell_cov_corr", "cell_cov_eig_ratio"],
                      pert_col="target", control=CTRL, input_type="counts",
                      validate_input=False, device="cpu")
     got = {}

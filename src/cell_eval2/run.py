@@ -19,17 +19,18 @@ from . import norm as _norm
 from .cache import (MISS, CacheStore, config_hash, fingerprint_adata,
                     fingerprint_de_table, result_fingerprint)
 from .catalog import CATALOG, _NAME_TO_CANONICAL, deseq2_metric_name, resolve_metrics
-from .config import DEParams, DiscriminationParams, EvalConfig, FilterParams
+from .config import DEParams, DiscriminationParams, EvalConfig, FilterParams, effective_lfc_nmae_clip
 from .de import assemble_prepared_de, prep_de_side, rank_de_side, resolve_target_genes
 from .gpu import resolve_device
 from .io import load_anndata, require_pert_labels, validate_pair
-from .metrics.de import de_lfc_nmae, de_pr_auc, de_sig_jaccard
+from .metrics.de import de_lfc_nmae, de_pr_auc, de_roc_auc, de_sig_jaccard
 from .metrics.direction import de_direction_reach
 from .metrics.delta import distance_unbiased, mse_unbiased, mse_unbiased_capped
 from .metrics.delta_degs import pearson_delta_degs
 from .metrics.discrimination import discrimination_score
 from .prep import (pseudobulk, pseudobulk_bulk_lognorm,
-                   pseudobulk_bulk_lognorm_with_moments, pseudobulk_with_moments)
+                   pseudobulk_bulk_lognorm_with_moments, pseudobulk_with_moments,
+                   pseudobulk_cell_mean, pseudobulk_cell_mean_with_moments)
 from .real_gate import (GateResult, constant_delta_prediction, constant_prediction,
                         evaluate_de_gate, evaluate_delta_gate, outside_summary)
 from .streaming_bulk import inmem_pseudobulk
@@ -374,7 +375,7 @@ def _log_peak_host_rss(pred_ad, real_ad) -> None:
     )
 
 
-def _warn_mixed_library_scale(cfg, effective_types: dict[str, str]) -> None:
+def _warn_mixed_library_scale(cfg, effective_types: dict[str, str], *, comparator) -> None:
     """#193: warn when the two sides' effective input types differ under a NUMERIC ``target_sum``,
     because only the counts side is then moved and the two end up at different library scales.
 
@@ -409,6 +410,8 @@ def _warn_mixed_library_scale(cfg, effective_types: dict[str, str]) -> None:
     both sides and both effective types are the declared ``counts``. It takes v1, or
     ``autodetect_input_type=true``, to reach a mixed pair at all.
     """
+    if comparator != "lognorm":
+        return
     pred_eff, real_eff = effective_types["pred"], effective_types["real"]
     if pred_eff == real_eff or cfg.target_sum is None:
         return
@@ -592,9 +595,7 @@ def dispatch_anndata_metrics(names, pred_bulks, real_bulks, genes, cfg,
                 # Comparator-space mass has a comparator-space denominator. Under the
                 # fallback, cfg.target_sum is already resolved against the real control pool
                 # (or remains None for already-lognorm input).
-                "mass_target": (
-                    cfg.bulk_target_sum if comparator == "bulk_lognorm" else cfg.target_sum
-                ),
+                "mass_target": _mass_target(cfg, comparator),
                 # issue #348, and the reason it is a separate argument rather than read off
                 # `pred_bulk`: a partial run hands over a RESTRICTED pred bulk, and the
                 # correction budget must not depend on the partitioning. Signature-filtered,
@@ -876,6 +877,7 @@ def dispatch_de_metrics(names, prepared_de, cfg) -> list[dict]:
             "prepared": prepared_de,
             "auc_pval_floor": cfg.de.auc_pval_floor,
             "auc_pval_floor_value": cfg.de.auc_pval_floor_value,
+            "lfc_nmae_clip": effective_lfc_nmae_clip(cfg),
         }
         sig = inspect.signature(spec.func)
         kwargs = {k: v for k, v in de_available.items() if k in sig.parameters}
@@ -897,6 +899,14 @@ def dispatch_de_metrics(names, prepared_de, cfg) -> list[dict]:
     return rows
 
 
+def _mass_target(cfg, comparator):
+    if comparator == "cell_mean_lognorm":
+        return cfg.cell_mean_target_sum
+    if comparator == "bulk_lognorm":
+        return cfg.bulk_target_sum
+    return cfg.target_sum
+
+
 def _use_gpu_pseudobulk(device: str, input_type: str, target_sum, target=None) -> bool:
     """GPU pseudobulk applies iff the device is CUDA, the matrix is raw counts (the
     accumulator computes CPM from counts), target_sum is numeric (the per-block
@@ -904,7 +914,7 @@ def _use_gpu_pseudobulk(device: str, input_type: str, target_sum, target=None) -
     normalization is given -- it is one the accumulator supports, so an
     accumulator-unsupported norm falls back to the CPU path instead of raising.
     Otherwise the CPU to_normalization+pseudobulk path runs (CPU numbers unchanged, fp64)."""
-    if target == "bulk_lognorm":
+    if target in _norm.PSEUDOBULK_COMPARATORS:
         # The accumulator sums counts and transforms at finalize; no per-cell CPM, so no
         # target_sum is needed and the v1-median exclusion does not apply (issue #264).
         return device == "cuda" and input_type == "counts"
@@ -1005,13 +1015,24 @@ def _side_bulks(source, *, fp, store, norms, cfg, side, effective_input_type=Non
                         adata, pert_col=cfg.pert_col, norms=[target],
                         target_sum=cfg.target_sum, device="cuda", with_moments=True,
                         bulk_target_sum=cfg.bulk_target_sum,
+                        cell_mean_target_sum=cfg.cell_mean_target_sum,
                     )
                     return bulks[target], moms[target]
                 return inmem_pseudobulk(
                     adata, pert_col=cfg.pert_col, norms=[target],
                     target_sum=cfg.target_sum, device="cuda",
                     bulk_target_sum=cfg.bulk_target_sum,
+                    cell_mean_target_sum=cfg.cell_mean_target_sum,
                 )[target]
+            if target == "cell_mean_lognorm":
+                if target_with_moments:
+                    perts, means, moms = pseudobulk_cell_mean_with_moments(
+                        adata, cfg.pert_col, cell_mean_target_sum=cfg.cell_mean_target_sum,
+                        input_type=eff)
+                    return (perts, means), moms
+                return pseudobulk_cell_mean(
+                    adata, cfg.pert_col, cell_mean_target_sum=cfg.cell_mean_target_sum,
+                    input_type=eff)
             if target == "bulk_lognorm":
                 # to_normalization cannot express this target (spec A1) -- it is a group-sum
                 # transform. Go straight to the pseudobulk seam. This branch is the CPU
@@ -1055,6 +1076,8 @@ def _side_bulks(source, *, fp, store, norms, cfg, side, effective_input_type=Non
                   # executes the guard it asked for.
                   "validate_input": cfg.validate_input,
                   "max_counts_per_cell": cfg.max_counts_per_cell}
+        if target == "cell_mean_lognorm":
+            params["cell_mean_target_sum"] = cfg.cell_mean_target_sum
         if target == "bulk_lognorm":
             # #271. This artifact IS the object that moved -- `pseudobulk_bulk_lognorm` reduces
             # through `prep._grouped_sums`, and nothing else in this params dict can see that its
@@ -1561,6 +1584,10 @@ _DE_RESULT_SEMANTICS = 2
 #: changes neither the DE tables nor the frozen competition and anchor identities.
 _PR_AUC_CLIP_SEMANTICS = 1
 
+#: #420, the same term for the ROC AUC clip: a warm result cache can hold a perfect separation's
+#: 1.0000000000000004. Scoped by `_roc_auc_used`; ROC AUC is not a vcc2026 member either.
+_ROC_AUC_CLIP_SEMANTICS = 1
+
 #: Bump when the MEANING of `pds_*` under `exclude_target_gene=True` changes. 3 = issue #343:
 #: the default `exclusion_scope` is "panel" -- EVERY panel target gene leaves the ranked feature
 #: space, where "row" dropped only the prediction row's own and left each reference
@@ -1835,6 +1862,14 @@ def _pr_auc_used(names) -> bool:
                for n in names if n in CATALOG)
 
 
+def _roc_auc_used(names) -> bool:
+    """Whether this run's result could depend on #420's ROC AUC clip. Keyed like
+    `_pr_auc_used`: both `de_*_roc_auc` backend families share one entry, and runs without
+    ROC AUC keep their warm cache."""
+    return any(_func_is_one_of(CATALOG[n].func, (de_roc_auc,))
+               for n in names if n in CATALOG)
+
+
 def _discrimination_exclusion_used(cfg, names) -> bool:
     """Whether this run's result could depend on the #248 exclusion semantics.
 
@@ -1871,7 +1906,7 @@ def _no_target_gene_declared(cfg) -> bool:
 def _result_config_digest(
     cfg, *, de_backend_used: bool, comparator: str, pds_exclusion_used: bool = False,
     ontarget_exclusion_used: bool = False, reach_floor_used: bool = False,
-    pr_auc_clip_used: bool = False,
+    pr_auc_clip_used: bool = False, roc_auc_clip_used: bool = False,
     no_drop_policy: list | None = None, cell_params: list | None = None,
     metric_versions: list | None = None,
 ) -> str:
@@ -1974,6 +2009,9 @@ def _result_config_digest(
         # metric keeps its warm cache. A counter, not a value: the clip has no knob.
         # See `_PR_AUC_CLIP_SEMANTICS`.
         d["pr_auc_clip_semantics"] = _PR_AUC_CLIP_SEMANTICS
+    if roc_auc_clip_used:
+        # #420, scoped the same way for `de_*_roc_auc`. See `_ROC_AUC_CLIP_SEMANTICS`.
+        d["roc_auc_clip_semantics"] = _ROC_AUC_CLIP_SEMANTICS
     if metric_versions:
         # #412, design §5.4's rule applied to the result cache (Copilot, #418): a selected
         # metric's version bump means its values moved, so a warm cache must not serve the old
@@ -2105,6 +2143,7 @@ def _run_cell_metrics_streaming(pred, real, cfg, *, on_resolved=None) -> pl.Data
         if on_resolved is not None:
             # #412 / design §8.3: report the open archives' resolved facts before scoring.
             comparator = _norm.resolve_comparator(
+                expr_pseudobulk=cfg.expr_pseudobulk,
                 version=cfg.version,
                 pred_input_type=effective_types["pred"],
                 real_input_type=effective_types["real"],
@@ -2255,7 +2294,13 @@ def _run_metrics(pred_ad, real_ad, *, cfg, de_pred, de_real, real_store, pred_st
             if cfg.validate_input and side == "real":
                 _check_scale_limit_once(adata, eff, cfg.max_counts_per_cell)
 
-    _warn_mixed_library_scale(cfg, effective_types)
+    comparator = _norm.resolve_comparator(
+        expr_pseudobulk=cfg.expr_pseudobulk,
+        version=cfg.version,
+        pred_input_type=effective_types["pred"],
+        real_input_type=effective_types["real"],
+    )
+    _warn_mixed_library_scale(cfg, effective_types, comparator=comparator)
 
     names, missing = resolve_metrics(cfg.metrics, version=cfg.version)
     if missing:
@@ -2269,11 +2314,6 @@ def _run_metrics(pred_ad, real_ad, *, cfg, de_pred, de_real, real_store, pred_st
     # selected metric reads.
     if not cell_only:
         cfg = _resolve_target_sum_from_control(cfg, real_ad)
-    comparator = _norm.resolve_comparator(
-        version=cfg.version,
-        pred_input_type=effective_types["pred"],
-        real_input_type=effective_types["real"],
-    )
     has_de = any(CATALOG[n].kind == "de" for n in names)
     needs_real_de = any(CATALOG[n].needs_real_de for n in names)
     de_backend_used = ((has_de and (de_real is None or de_pred is None))
@@ -2337,6 +2377,7 @@ def _run_metrics(pred_ad, real_ad, *, cfg, de_pred, de_real, real_store, pred_st
                 ontarget_exclusion_used=_ontarget_exclusion_used(names),
                 reach_floor_used=_reach_floor_used(names),
                 pr_auc_clip_used=_pr_auc_used(names),
+                roc_auc_clip_used=_roc_auc_used(names),
                 no_drop_policy=_no_drop_policy(names, cfg.version, cfg.de.backend),
                 cell_params=_cell_metric_params(names),
                 metric_versions=_result_metric_versions(names),
@@ -2987,6 +3028,7 @@ def precompute_cache(adata_or_path, *, side: str, config: EvalConfig, de=None,
             raise ValueError(f"perturbation column {cfg.pert_col!r} missing from adata.obs")
         fp = fingerprint_adata(adata, pert_col=cfg.pert_col, strict=cfg.cache_strict)
         names, _missing = resolve_metrics(cfg.metrics, version=cfg.version)
+        supplied_comparator = comparator is not None
         if comparator is None:
             expr_names = [n for n in names if CATALOG[n].normalization == _norm.EXPR_COMPARATOR]
             if expr_names:
@@ -2995,22 +3037,10 @@ def precompute_cache(adata_or_path, *, side: str, config: EvalConfig, de=None,
                     f"comparator metrics are requested: {expr_names}"
                 )
             comparator = "lognorm"  # inert while every selected metric declares a concrete key
-        if comparator not in ("bulk_lognorm", "lognorm"):
-            raise ValueError(
-                "comparator must be 'bulk_lognorm' or 'lognorm', "
-                f"got {comparator!r}"
-            )
-        if comparator == "bulk_lognorm":
-            if cfg.version != "v2":
-                raise ValueError(
-                    "precompute_cache comparator='bulk_lognorm' requires version='v2', "
-                    f"got version={cfg.version!r}"
-                )
-            if eff != "counts":
-                raise ValueError(
-                    "precompute_cache comparator='bulk_lognorm' requires the local side to "
-                    f"have effective input type 'counts', got {eff!r} for side={side!r}"
-                )
+        if supplied_comparator:
+            _norm.check_one_sided_comparator(
+                comparator, version=cfg.version, expr_pseudobulk=cfg.expr_pseudobulk,
+                effective_input_type=eff, caller="precompute_cache")
         norms = _needed_normalizations(names, comparator=comparator)
         moment_norms = _moment_normalizations(names, comparator=comparator)
         _side_bulks(adata, fp=fp, store=store, norms=norms, cfg=cfg, side=side,

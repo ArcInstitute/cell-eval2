@@ -1,8 +1,12 @@
 """Record reproducible settings for #412, design §8.1–§9.
 
 Every field ``baseline.config_digest`` covers, with its final value, minus the
-metric selection, plus the run-time facts belongs here. Inert fields stay in:
-over-strict, never wrong. The registry covers ``EvalConfig`` so a new field cannot
+metric selection, plus the run-time facts belongs here. Inert fields without a
+neutral value stay in: over-strict, never wrong. A key declaring one is left out
+where ``config.omit_neutral`` omits it: by default at its neutral value, or exactly
+where its ``omit_when`` predicate says, staying recorded elsewhere even at neutral.
+Replay refuses a missing key the completed config would record (spec 2026-11-26
+§3.2). The registry covers ``EvalConfig`` so a new field cannot
 silently escape recording. A key added after 0.20.0 must declare ``neutral``:
 the value reproducing behaviour before the key existed (design §9).
 """
@@ -19,9 +23,10 @@ import numpy as np
 
 from .baseline import DIGEST_EXEMPT_FIELDS
 from .catalog import CATALOG
-from .config import EvalConfig
+from .config import EvalConfig, active_settings, omit_neutral
 from .de_compute import _BACKEND_MODULE
 from .run import RunFacts
+from .moments import DEFAULT_CELL_MEAN_TARGET_SUM
 
 
 NO_NEUTRAL = object()
@@ -75,9 +80,13 @@ SETTINGS: tuple[SettingKey, ...] = (
     SettingKey(("de", "fdr_scope"), ("de", "fdr_scope")),
     SettingKey(("de", "auc_pval_floor"), ("de", "auc_pval_floor")),
     SettingKey(("de", "auc_pval_floor_value"), ("de", "auc_pval_floor_value"), is_float=True),
+    SettingKey(("de", "lfc_nmae_clip"), ("de", "lfc_nmae_clip"), is_float=True, neutral=None),
     SettingKey(("de", "engine"), None, fact=True),
     SettingKey(("target_gene_map",), ("target_gene_map",)),
     SettingKey(("bulk_target_sum",), ("bulk_target_sum",), is_float=True),
+    SettingKey(("expr_pseudobulk",), ("expr_pseudobulk",), neutral="group_sum"),
+    SettingKey(("cell_mean_target_sum",), ("cell_mean_target_sum",), is_float=True,
+               neutral=DEFAULT_CELL_MEAN_TARGET_SUM),
     SettingKey(("comparator",), None, fact=True),
     SettingKey(("scoring_path",), None, fact=True),
 )
@@ -208,12 +217,17 @@ def build_settings(facts: RunFacts) -> dict:
     result["comparator"] = facts.comparator
     result["scoring_path"] = facts.scoring_path
 
-    expected = {key.path for key in SETTINGS}
+    full = result
+    result = omit_neutral(full)
+    omitted = set(_leaves(full)) - set(_leaves(result))
+    undeclared = omitted - {key.path for key in SETTINGS if key.neutral is not NO_NEUTRAL}
+    expected = {key.path for key in SETTINGS} - omitted
     actual = set(_leaves(result))
-    if actual != expected:
+    if actual != expected or undeclared:
         raise RuntimeError(
             f"Settings registry/config drift: missing {sorted(expected - actual)!r}; "
-            f"unexpected {sorted(actual - expected)!r}"
+            f"unexpected {sorted(actual - expected)!r}; "
+            f"omitted without a neutral value {sorted(undeclared)!r}"
         )
     check_recordable(facts.config)
     # check_recordable has excluded scalars baseline.config_digest would stringify;
@@ -259,6 +273,7 @@ def settings_to_config(doc: Mapping) -> EvalConfig:
     # Document order preserves config_digest for explicit and derived selections;
     # catalog order would change their identity (#412, design §9).
     data = {"metrics": list(metrics)}
+    filled = []
     for key in SETTINGS:
         try:
             value = _get(settings, key.path)
@@ -266,12 +281,20 @@ def settings_to_config(doc: Mapping) -> EvalConfig:
             if key.neutral is NO_NEUTRAL:
                 raise ValueError(f"Missing setting: {'.'.join(key.path)}") from None
             value = key.neutral
+            if key.field is not None:
+                filled.append(key)
         if key.field is not None:
             current = data
             for part in key.field[:-1]:
                 current = current.setdefault(part, {})
             current[key.field[-1]] = value
-    return EvalConfig.from_dict(data)
+    cfg = EvalConfig.from_dict(data)
+    # A writer never omits an active setting (spec 2026-11-26 §3.2).
+    active = active_settings(cfg.to_dict(), (key.field for key in filled))
+    for key in filled:
+        if key.field in active:
+            raise ValueError(f"Missing setting: {'.'.join(key.path)}")
+    return cfg
 
 
 def recorded_facts(settings: Mapping) -> dict[str, object]:

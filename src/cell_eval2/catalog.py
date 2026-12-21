@@ -71,7 +71,7 @@ class MetricSpec:
     profiles: tuple[str, ...]
     kind: Literal["de", "anndata", "cell"]
     normalization: Literal[
-        "counts", "normalized", "lognorm", "bulk_lognorm", "expr_comparator"
+        "counts", "normalized", "lognorm", "bulk_lognorm", "cell_mean_lognorm", "expr_comparator"
     ] | None
     agg: Literal["mean", "median", "ratio_of_sums"]   # REQUIRED: no silent default
     v1_name: str | None = None               # inherited byte-compat label (v1 output + input alias)
@@ -290,7 +290,53 @@ def _disc(distance: str) -> Callable:
 
 
 # #412, design §5.5: bump when a metric is added, removed, or bumps its version.
-METRICS_VERSION: int = 2
+# 0.23.0: the context family's 9 metrics added.
+METRICS_VERSION: int = 3
+
+
+@dataclass(frozen=True)
+class ContextMetricSpec:
+    name: str
+    role: Literal["score", "diagnostic", "reference"]
+    direction: Literal["higher"] | None
+    floor: float | None
+    axis: Literal["context", "context_pair"]
+    tolerance: Literal["exact", "continuous"]
+    version: int = 1
+
+    def __post_init__(self) -> None:
+        if isinstance(self.version, bool) or not isinstance(self.version, int) or self.version < 1:
+            raise ValueError(
+                f"metric {self.name!r}: version must be an int (not bool) >= 1; "
+                f"got {self.version!r}"
+            )
+        if self.role not in ("score", "diagnostic", "reference"):
+            raise ValueError(f"metric {self.name!r}: unknown role {self.role!r}")
+        if self.direction not in (None, "higher"):
+            raise ValueError(f"metric {self.name!r}: unknown direction {self.direction!r}")
+        if self.axis not in ("context", "context_pair"):
+            raise ValueError(f"metric {self.name!r}: unknown axis {self.axis!r}")
+        if self.tolerance not in ("exact", "continuous"):
+            raise ValueError(f"metric {self.name!r}: unknown tolerance {self.tolerance!r}")
+        if (self.floor is None) != (self.role == "reference"):
+            raise ValueError(f"metric {self.name!r}: floor must be None exactly for reference metrics")
+
+
+CONTEXT_HEADLINE = "value"
+CONTEXT_CATALOG: dict[str, ContextMetricSpec] = {
+    name: ContextMetricSpec(name, role, direction, floor, axis, tolerance)
+    for name, role, direction, floor, axis, tolerance in [
+        ("context_slope", "score", "higher", 0., "context", "continuous"),
+        ("context_rho", "diagnostic", "higher", 0., "context", "continuous"),
+        ("context_amp", "diagnostic", None, 0., "context", "continuous"),
+        ("context_slope_snr", "score", "higher", 0., "context", "continuous"),
+        ("context_rho_snr", "diagnostic", "higher", 0., "context", "continuous"),
+        ("context_amp_snr", "diagnostic", None, 0., "context", "continuous"),
+        ("context_dda", "score", "higher", .5, "context_pair", "exact"),
+        ("context_share", "reference", None, None, "context", "continuous"),
+        ("context_xcos", "reference", None, None, "context_pair", "continuous"),
+    ]
+}
 
 
 CATALOG: dict[str, MetricSpec] = {
@@ -912,9 +958,9 @@ def needs_moments_transitively(name: str) -> bool:
     with ``expr_mse_unbiased_capped`` and ``expr_distance_unbiased`` back; ``vcc2026`` goes
     7 -> 9. With this predicate they are 50 -> 50 and 6 -> 6.
 
-    Callers are the two moments exclusions that exist because ``partition_inmem`` cannot
-    supply moments -- ``tests/_helpers.full_minus_moments`` and the out-of-core manifest CLI
-    runner -- both of which issue #272 deletes.
+    Callers are the three moments exclusions that exist because ``partition_inmem`` cannot
+    supply moments -- ``tests/_helpers.full_minus_moments``, the out-of-core manifest CLI
+    runner and ``tools/cellstream_perf.cli_config`` -- all of which issue #272 deletes.
     """
     spec = CATALOG[name]
     if spec.needs_moments:

@@ -3,6 +3,15 @@
     "cell_cov_ccc",
     "cell_cov_corr",
     "cell_cov_eig_ratio",
+    "context_amp",
+    "context_amp_snr",
+    "context_dda",
+    "context_rho",
+    "context_rho_snr",
+    "context_share",
+    "context_slope",
+    "context_slope_snr",
+    "context_xcos",
     "de_deseq2_direction_coverage",
     "de_deseq2_direction_fidelity",
     "de_deseq2_direction_fidelity_raw",
@@ -122,6 +131,78 @@
         "axis": "perturbation",
         "direction": null,
         "statistic": "mean",
+        "tolerance": "continuous"
+      }
+    },
+    "context_amp": {
+      "1": {
+        "axis": "context",
+        "direction": null,
+        "statistic": "value",
+        "tolerance": "continuous"
+      }
+    },
+    "context_amp_snr": {
+      "1": {
+        "axis": "context",
+        "direction": null,
+        "statistic": "value",
+        "tolerance": "continuous"
+      }
+    },
+    "context_dda": {
+      "1": {
+        "axis": "context_pair",
+        "direction": "higher",
+        "statistic": "value",
+        "tolerance": "exact"
+      }
+    },
+    "context_rho": {
+      "1": {
+        "axis": "context",
+        "direction": "higher",
+        "statistic": "value",
+        "tolerance": "continuous"
+      }
+    },
+    "context_rho_snr": {
+      "1": {
+        "axis": "context",
+        "direction": "higher",
+        "statistic": "value",
+        "tolerance": "continuous"
+      }
+    },
+    "context_share": {
+      "1": {
+        "axis": "context",
+        "direction": null,
+        "statistic": "value",
+        "tolerance": "continuous"
+      }
+    },
+    "context_slope": {
+      "1": {
+        "axis": "context",
+        "direction": "higher",
+        "statistic": "value",
+        "tolerance": "continuous"
+      }
+    },
+    "context_slope_snr": {
+      "1": {
+        "axis": "context",
+        "direction": "higher",
+        "statistic": "value",
+        "tolerance": "continuous"
+      }
+    },
+    "context_xcos": {
+      "1": {
+        "axis": "context_pair",
+        "direction": null,
+        "statistic": "value",
         "tolerance": "continuous"
       }
     },
@@ -894,5 +975,5 @@
       }
     }
   },
-  "metrics_version": 2
+  "metrics_version": 3
 }

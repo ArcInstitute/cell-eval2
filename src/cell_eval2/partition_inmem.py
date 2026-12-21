@@ -566,6 +566,25 @@ def _apply_bundle_bulk_target_sum(cache_dir, cfg: EvalConfig, manifest) -> EvalC
     return replace(cfg, bulk_target_sum=bundle_ts)
 
 
+def _apply_bundle_cell_mean_target_sum(cache_dir, cfg: EvalConfig, manifest) -> EvalConfig:
+    """Verify the cell-mean scale; a consumer never adopts a different scale."""
+    if manifest.get("comparator") != "cell_mean_lognorm":
+        return cfg
+    if "cell_mean_target_sum" not in manifest:
+        raise ValueError(
+            f"reference bundle in {cache_dir!r} has comparator='cell_mean_lognorm' but no "
+            "'cell_mean_target_sum'; rebuild it before consuming it"
+        )
+    bundle_ts = float(manifest["cell_mean_target_sum"])
+    if cfg.cell_mean_target_sum != bundle_ts:
+        raise ValueError(
+            f"config cell_mean_target_sum={cfg.cell_mean_target_sum!r} disagrees with the "
+            f"reference bundle's cell_mean_target_sum={bundle_ts!r} in {cache_dir!r}; "
+            "rebuild it at the requested scale"
+        )
+    return replace(cfg, cell_mean_target_sum=bundle_ts)
+
+
 def _one_sided_comparator(names, comparator, *, cfg: EvalConfig, caller: str,
                           fallback: str, effective_input_type: str | None = None) -> str:
     """Validate an explicit run comparator at a one-sided API boundary.
@@ -574,6 +593,7 @@ def _one_sided_comparator(names, comparator, *, cfg: EvalConfig, caller: str,
     ``EXPR_COMPARATOR``. Concrete-normalization and DE-only callers remain source compatible;
     for them ``fallback`` is inert because no selected lookup consumes the policy.
     """
+    supplied_comparator = comparator is not None
     expr_names = [n for n in names if CATALOG[n].normalization == _norm.EXPR_COMPARATOR]
     if comparator is None:
         if expr_names:
@@ -582,21 +602,10 @@ def _one_sided_comparator(names, comparator, *, cfg: EvalConfig, caller: str,
                 f"metrics are requested: {expr_names}"
             )
         comparator = fallback
-    if comparator not in ("bulk_lognorm", "lognorm"):
-        raise ValueError(
-            f"{caller} comparator must be 'bulk_lognorm' or 'lognorm', got {comparator!r}"
-        )
-    if comparator == "bulk_lognorm":
-        if cfg.version != "v2":
-            raise ValueError(
-                f"{caller} comparator='bulk_lognorm' requires version='v2', got "
-                f"version={cfg.version!r}"
-            )
-        if effective_input_type is not None and effective_input_type != "counts":
-            raise ValueError(
-                f"{caller} comparator='bulk_lognorm' requires a counts local side, but its "
-                f"effective input type is {effective_input_type!r}"
-            )
+    if supplied_comparator or expr_names:
+        _norm.check_one_sided_comparator(
+            comparator, version=cfg.version, expr_pseudobulk=cfg.expr_pseudobulk,
+            effective_input_type=effective_input_type, caller=caller)
     return comparator
 
 
@@ -715,6 +724,8 @@ def _write_reference_bundle(cache_dir, *, cfg, bulks, control_ad,
         # footings. See BUNDLE_SEMANTIC_FIELDS for why each one is in, and which are out.
         BUNDLE_SEMANTICS_KEY: _bundle_semantics(cfg),
     }
+    if comparator == "cell_mean_lognorm":
+        manifest["cell_mean_target_sum"] = float(cfg.cell_mean_target_sum)
     if real_de_provenance is not None:
         # Ground-truth DE cache provenance: which committed entry real_de.parquet links to.
         # Recorded only when a provider supplied the table (the cache is on); a bundle built
@@ -1079,6 +1090,7 @@ def _build_pred_control_reference_core(source: PertBatchSource, *, config, cache
             caller="build_pred_control_reference", effective_input_type=pred_eff,
         )
         cfg = _apply_bundle_bulk_target_sum(cache_dir, cfg, manifest)
+        cfg = _apply_bundle_cell_mean_target_sum(cache_dir, cfg, manifest)
         # #181. Only inside this branch: the `else` below is the standalone numeric-target
         # builder that runs against an EMPTY cache dir with no real bundle to verify against
         # (tests/test_partition_inmem_pred_control.py:37), and requiring a manifest there would be
@@ -1314,6 +1326,7 @@ def score_piece(pred_piece, cache_dir, *, config, piece_id=None, partial_out=Non
         if de_out is not None:
             os.makedirs(de_out, exist_ok=True)
 
+    requested = comparator
     cfg = _require_partition_config(_resolve_config(config, {}))
     # Resolved ONCE, here (an iterator selection would be exhausted by a second resolution),
     # and refused before the bundle or the piece is read: a refused selection must not pay
@@ -1348,6 +1361,7 @@ def score_piece(pred_piece, cache_dir, *, config, piece_id=None, partial_out=Non
     # reference.json once per batch, which is the whole point of the bundle (#153).
     cfg = _bundle_target_sum(cache_dir, cfg, manifest=manifest)
     cfg = _apply_bundle_bulk_target_sum(cache_dir, cfg, manifest)
+    cfg = _apply_bundle_cell_mean_target_sum(cache_dir, cfg, manifest)
     # #181: and every OTHER field that changes what the cached artifacts mean. Verified, never
     # adopted -- unlike the two targets above, there is no unresolved form to fill in, and
     # silently adopting a bundle's de.epsilon would mean scoring under a policy the caller did
@@ -1429,7 +1443,7 @@ def score_piece(pred_piece, cache_dir, *, config, piece_id=None, partial_out=Non
             _check_control_space(cache_dir, cfg, manifest, piece_eff=piece_eff)
         cfg = _replace(cfg, input_type=piece_eff)
         _one_sided_comparator(
-            names, comparator, cfg=cfg, caller="score_piece", fallback=comparator,
+            names, requested, cfg=cfg, caller="score_piece", fallback=comparator,
             effective_input_type=piece_eff,
         )
 

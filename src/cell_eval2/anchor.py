@@ -33,7 +33,7 @@ import polars as pl
 from .cache import _hash_obj, config_hash, fingerprint_adata
 from .catalog import _LFC_NMAE_METRICS, _NAME_TO_CANONICAL, resolve_metrics
 from .ceiling import _disjoint_halves
-from .config import EvalConfig
+from .config import EvalConfig, effective_lfc_nmae_clip
 from .io import load_anndata, require_pert_labels
 from .lfc_nmae_ref import _assert_disjoint_controls, compute_lfc_nmae_reference
 from .run import (
@@ -430,9 +430,12 @@ def anchor_semantic_params(cfg: EvalConfig, real_ad, names) -> dict:
     eff_pred = _effective_input_type(real_ad, cfg, side="pred")
     params["input_type_effective_real"] = eff_real
     params["input_type_effective_pred"] = eff_pred
-    params["comparator"] = resolve_comparator(version=cfg.version,
+    params["comparator"] = resolve_comparator(
+                                              expr_pseudobulk=cfg.expr_pseudobulk, version=cfg.version,
                                               pred_input_type=eff_pred,
                                               real_input_type=eff_real)
+    if params["comparator"] == "cell_mean_lognorm":
+        params["cell_mean_target_sum"] = cfg.cell_mean_target_sum
     is_pds = any(_is_discrimination(CATALOG[n].func) for n in names)
     is_de = any(CATALOG[n].kind == "de" or CATALOG[n].needs_real_de for n in names)
     # #172 gave the EXPRESSION legs a third consumer of the map, and it is neither of the two
@@ -523,6 +526,10 @@ def anchor_semantic_params(cfg: EvalConfig, real_ad, names) -> dict:
     # scoring on a CPU node. That is the rule the existing caches already enforce; the
     # alternative is silently mixing two engines' numbers inside one competition scale.
     params["device"] = _cache_device(cfg)
+    # Only active lfc_nmae clips enter the identity; frozen unclipped anchors stay valid.
+    clip = effective_lfc_nmae_clip(cfg)
+    if clip is not None and _lfc_nmae_names(list(names)):
+        params["de.lfc_nmae_clip"] = clip
     if is_de:
         params.update({f"de.{f}": getattr(cfg.de, f) for f in _SEMANTIC_DE_FIELDS})
         try:

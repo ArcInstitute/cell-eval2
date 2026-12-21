@@ -213,14 +213,16 @@ def test_result_semantics_payload_covers_agg_derived_normalization_and_worst_val
             # rows are NaN before the fill runs), and the counter for what the gated fill does.
             "metric_real_gate", "real_gate_semantics",
             # #397: what a `None` value in `target_gene_map`, and its "*" key, mean.
-            "no_target_gene_semantics"} == set(sem)
+            "no_target_gene_semantics",
+            # #420: the ROC AUC clip -- a stored partial can hold an unclipped value above 1.
+            "roc_auc_clip_semantics"} == set(sem)
     # The schema number is pinned EXACTLY. `<= {True, False}` and a `current - 1` stale test both
     # pass for a reverted constant or an all-False mapping, which codex-review round 3 called out as
     # non-discriminating. Bumped 2 -> 3 by #172, 3 -> 4 by the `reach_purity_floor` term and
     # 4 -> 5 by #271's `grouped_sum_reduction_semantics`, 5 -> 6 by #391's `metric_real_gate`
-    # and `real_gate_semantics`, and 6 -> 7 by #397's `no_target_gene_semantics`, per this
-    # module's own "bump when the payload gains a term" rule.
-    assert sem["schema"] == 7
+    # and `real_gate_semantics`, 6 -> 7 by #397's `no_target_gene_semantics`, and 7 -> 8 by #420's
+    # `roc_auc_clip_semantics`, per this module's own "bump when the payload gains a term" rule.
+    assert sem["schema"] == 8
     # kind routes the dispatch; needs_moments selects a DIFFERENT cache artifact and computation.
     assert dict(sem["metric_kind"])["pds_cosine"] == "anndata"
     assert dict(sem["metric_kind"])["de_wilcoxon_lfc_nmae"] == "de"
@@ -277,6 +279,18 @@ def test_aggregate_refuses_a_partial_whose_semantics_THIS_BUILD_does_not_produce
     _sem_partial(out, "s0", semantics=stale)
     _sem_partial(out, "s1", semantics=stale, value=3.0)
     with pytest.raises(ValueError, match="semantics this build does not produce"):
+        partition.aggregate_partials(out)
+
+
+def test_a_partial_from_before_the_roc_auc_clip_is_refused(tmp_path):
+    """#420: a partial written before the ROC AUC clip can hold an unclipped 1.0000000000000004,
+    and none of its other sidecar fields sees the change (codex-review), so a pre-#420 payload --
+    no clip counter, schema 7 -- must not reduce."""
+    out = str(tmp_path)
+    sem = partition.result_semantics(["mae"], comparator="lognorm")
+    pre_420 = {**{k: v for k, v in sem.items() if k != "roc_auc_clip_semantics"}, "schema": 7}
+    _sem_partial(out, "s0", semantics=pre_420)
+    with pytest.raises(ValueError, match=r"does not produce.*'roc_auc_clip_semantics'"):
         partition.aggregate_partials(out)
 
 

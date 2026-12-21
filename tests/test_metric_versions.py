@@ -1,13 +1,14 @@
 import argparse
+from copy import deepcopy
 import dataclasses
 import json
 import pathlib
 
 import pytest
 
-from cell_eval2 import catalog
+from cell_eval2 import catalog, evaluation_results
 from cell_eval2.baseline import _baseline_policy_dict, build_run_meta, config_digest
-from cell_eval2.catalog import CATALOG, METRICS_VERSION, PROFILES, resolve_metrics
+from cell_eval2.catalog import CATALOG, CONTEXT_CATALOG, METRICS_VERSION, PROFILES, resolve_metrics
 from cell_eval2.catalog_text import text_key
 from cell_eval2.config import DEParams, EvalConfig
 from cell_eval2.evaluation_results import (SCALAR_METRICS, extend_ledger, headline_statistic,
@@ -47,7 +48,7 @@ def test_tolerance_must_be_a_known_class():
 
 
 def test_counter_includes_true_degs_metric():
-    assert METRICS_VERSION == 2
+    assert METRICS_VERSION == 3
 
 
 def test_scalar_metrics_are_the_nsig_spearman_pair():
@@ -63,6 +64,64 @@ def test_scalar_metrics_are_the_nsig_spearman_pair():
 
 def test_identity_snapshot_holds():
     assert identity_violations(json.loads(SNAPSHOT.read_text()), metric_identity()) == []
+
+
+def test_identity_includes_both_catalogs_in_sorted_order():
+    current = metric_identity()
+    assert current["metrics_version"] == 3
+    assert len(current["metrics"]) == 108
+    assert list(current["metrics"]) == sorted(CATALOG.keys() | CONTEXT_CATALOG.keys())
+
+
+@pytest.mark.parametrize("name,tolerance,direction,axis", [
+    ("context_slope", "continuous", "higher", "context"),
+    ("context_rho", "continuous", "higher", "context"),
+    ("context_amp", "continuous", None, "context"),
+    ("context_slope_snr", "continuous", "higher", "context"),
+    ("context_rho_snr", "continuous", "higher", "context"),
+    ("context_amp_snr", "continuous", None, "context"),
+    ("context_dda", "exact", "higher", "context_pair"),
+    ("context_share", "continuous", None, "context"),
+    ("context_xcos", "continuous", None, "context_pair"),
+])
+def test_context_metric_identity(name, tolerance, direction, axis):
+    assert metric_identity()["metrics"][name] == {
+        "version": 1, "tolerance": tolerance, "statistic": "value",
+        "direction": direction, "axis": axis,
+    }
+    assert headline_statistic(name) == "value"
+    assert metric_axis(name) == axis
+
+
+def _pre_context_ledger(metrics_version):
+    """A ledger recorded before the context family, built here rather than read from the committed
+    fixture, which the release extends with these very metrics."""
+    current = metric_identity()
+    pre = {"metrics_version": metrics_version,
+           "metrics": {k: v for k, v in current["metrics"].items() if k not in CONTEXT_CATALOG}}
+    return extend_ledger(None, pre)
+
+
+def test_context_additions_require_metrics_version_bump(monkeypatch):
+    before = evaluation_results.METRICS_VERSION - 1
+    ledger = _pre_context_ledger(before)
+    assert identity_violations(ledger, metric_identity()) == []
+    monkeypatch.setattr(evaluation_results, "METRICS_VERSION", before)
+    assert identity_violations(ledger, metric_identity()) == [
+        f"{name}: added without a metrics_version bump" for name in sorted(CONTEXT_CATALOG)
+    ]
+
+
+def test_extended_ledger_protects_context_axis():
+    committed = json.loads(SNAPSHOT.read_text())
+    current = metric_identity()
+    ledger = extend_ledger(committed, current)
+    assert identity_violations(ledger, current) == []
+    changed = deepcopy(current)
+    changed["metrics"]["context_slope"]["axis"] = "context_pair"
+    assert identity_violations(ledger, changed) == [
+        "context_slope v1: headline statistic, direction or axis changed without a version bump"
+    ]
 
 
 def test_tolerance_change_requires_a_metric_version_bump():

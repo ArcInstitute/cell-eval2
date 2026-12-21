@@ -247,7 +247,7 @@ def test_mixed_effective_types_under_a_numeric_target_sum_warn(caplog):
     from cell_eval2.run import _warn_mixed_library_scale
     cfg = replace(EvalConfig.v2(), target_sum=1e6)
     with caplog.at_level(logging.WARNING, logger="cell_eval2.run"):
-        _warn_mixed_library_scale(cfg, {"pred": "lognorm", "real": "counts"})
+        _warn_mixed_library_scale(cfg, {"pred": "lognorm", "real": "counts"}, comparator="lognorm")
     assert "effective input types DIFFER" in caplog.text
     assert "14.9x-25.2x" in caplog.text          # the measured cost, not a vague caution
     assert "target_sum=None" in caplog.text      # and the remedy
@@ -264,7 +264,7 @@ def test_the_mixed_scale_warning_does_not_fire_when_it_should_not(caplog, types,
     from cell_eval2.run import _warn_mixed_library_scale
     cfg = replace(EvalConfig.v2(), target_sum=target_sum)
     with caplog.at_level(logging.WARNING, logger="cell_eval2.run"):
-        _warn_mixed_library_scale(cfg, types)
+        _warn_mixed_library_scale(cfg, types, comparator="lognorm")
     assert "effective input types DIFFER" not in caplog.text
 
 

@@ -120,7 +120,7 @@ def test_the_real_bulk_lognorm_cache_persists_the_jackknife(
 ):
     _pred, real = synthetic_counts_pair
     cache_dir = tmp_path / "real"
-    cfg = EvalConfig(
+    cfg = EvalConfig(expr_pseudobulk="group_sum",
         metrics=["expr_mse_unbiased"], cache_real=str(cache_dir), device="cpu"
     )
     precompute_cache(real, side="real", config=cfg, comparator="bulk_lognorm")
@@ -132,7 +132,7 @@ def test_the_pred_bulk_lognorm_cache_persists_the_jackknife(
 ):
     pred, _real = synthetic_counts_pair
     cache_dir = tmp_path / "pred"
-    cfg = EvalConfig(
+    cfg = EvalConfig(expr_pseudobulk="group_sum",
         metrics=["expr_mse_unbiased"], cache_pred=str(cache_dir), device="cpu"
     )
     precompute_cache(pred, side="pred", config=cfg, comparator="bulk_lognorm")

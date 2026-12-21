@@ -1,6 +1,10 @@
-from cell_eval2.catalog import CATALOG
+import pytest
+
+from cell_eval2.catalog import CATALOG, CONTEXT_CATALOG
 from cell_eval2.catalog_text import (AXES, FACETS, FAMILIES, METRIC_TEXT, STATISTICS,
+                                     CONTEXT_AXES, CONTEXT_FACETS, CONTEXT_STATISTICS,
                                      de_method, metric_text, text_key)
+from catalog_text_sync import DRAFT, differences, emit, parse_draft
 
 _K = (50, 100, 200, 500)
 FAMILY_MEMBERS = {   # design §7, verbatim
@@ -21,12 +25,39 @@ FAMILY_MEMBERS = {   # design §7, verbatim
                   "direction_reach_unbounded", "direction_reach_unbounded_raw"},
     "agreement": {"overlap_adjusted", "precision_adjusted", "sig_recall_adjusted", "sig_mcc"},
     "covariance": {"cell_cov_corr", "cell_cov_eig_ratio", "cell_cov_ccc"},
+    "context": {"context_slope", "context_rho", "context_amp", "context_slope_snr",
+                "context_rho_snr", "context_amp_snr", "context_dda", "context_share",
+                "context_xcos"},
 }
 
 
+def test_generated_tables_match_draft_and_emit_round_trip():
+    from cell_eval2 import catalog_text
+
+    tables = parse_draft(DRAFT.read_text())
+    emitted = {"MetricText": catalog_text.MetricText}
+    exec(emit(tables), emitted)
+    for name, table in tables.items():
+        assert differences(table, getattr(catalog_text, name), name) == []
+        assert differences(table, emitted[name], name) == []
+
+
+@pytest.mark.parametrize("replacement", [
+    "| `value` | Value | Missing combine. |",
+    "| `value` | Value | Empty combine. |  |",
+    "| `value` | Value | Missing terminator. | `mean`",
+    "| `value` | Value | Duplicate key. | `mean` |\n| `value` | Value | Again. | `mean` |",
+])
+def test_context_declarations_reject_malformed_rows(replacement):
+    before, context = DRAFT.read_text().split("## Context declarations\n", 1)
+    row = next(line for line in context.splitlines() if line.startswith("| `value` |"))
+    with pytest.raises(ValueError):
+        parse_draft(before + "## Context declarations\n" + context.replace(row, replacement))
+
+
 def test_every_catalog_entry_has_one_row_and_every_row_an_entry():
-    assert {text_key(n) for n in CATALOG} == set(METRIC_TEXT)
-    assert len(METRIC_TEXT) == 58
+    assert {text_key(n) for n in CATALOG.keys() | CONTEXT_CATALOG.keys()} == set(METRIC_TEXT)
+    assert len(METRIC_TEXT) == 67
 
 
 def test_both_de_families_share_their_row():
@@ -38,6 +69,7 @@ def test_both_de_families_share_their_row():
 def test_families_are_the_design_table():
     got = {f: {k for k, t in METRIC_TEXT.items() if t.family == f} for f in FAMILIES}
     assert got == FAMILY_MEMBERS
+    assert FAMILIES[-1] == "context"
 
 
 def test_text_is_one_plain_sentence_and_non_empty():
@@ -54,6 +86,11 @@ def test_bounds_follow_the_draft():
     assert b("direction_fidelity") == b("direction_fidelity_yield") == (-20.0, 1.0)
     assert b("lfc_nmae") == b("cell_cov_eig_ratio") == (0.0, None)
     assert b("direction_yield") == b("expr_mse_unbiased_capped_norm") == (None, None)
+    assert {name: b(name) for name in CONTEXT_CATALOG} == {
+        name: ((0.0, 1.0) if name == "context_dda" else
+               (0.0, None) if name in ("context_amp", "context_amp_snr") else (None, None))
+        for name in FAMILY_MEMBERS["context"]
+    }
     for key, t in METRIC_TEXT.items():
         if t.min is not None and t.max is not None:
             assert t.min < t.max, key
@@ -71,6 +108,117 @@ def test_declarations():
         "count": "sum", "null_count": "sum", "mean": "mean", "std": "none", "min": "none",
         "max": "none", "median": "none", "value": "mean", "ratio_of_sums": "mean"}
     assert list(AXES) == ["perturbation"] and list(FACETS) == ["family", "kind", "de_method"]
-    for d in (*STATISTICS.values(), *AXES.values(), *FACETS.values()):
+    for d in (*STATISTICS.values(), *AXES.values(), *FACETS.values(),
+              *CONTEXT_STATISTICS.values(), *CONTEXT_AXES.values(), *CONTEXT_FACETS.values()):
         assert d["display_name"] and d["description"].endswith(".")
         assert "`" not in d["display_name"] + d["description"]
+
+
+def test_per_context_declarations_are_unchanged():
+    assert STATISTICS == {
+        'count': {
+            'display_name': 'Count',
+            'description': "Number of the metric's values along its axis, null values included.",
+            'combine': 'sum',
+        },
+        'null_count': {
+            'display_name': 'Null count',
+            'description': "Number of null values along the metric's axis.",
+            'combine': 'sum',
+        },
+        'mean': {
+            'display_name': 'Mean',
+            'description': "Arithmetic mean of the metric's values along its axis, excluding null values.",
+            'combine': 'mean',
+        },
+        'std': {
+            'display_name': 'Standard deviation',
+            'description': "Sample standard deviation of the metric's values along its axis, excluding null values; null when fewer than 2 values remain.",
+            'combine': 'none',
+        },
+        'min': {
+            'display_name': 'Minimum',
+            'description': "Smallest of the metric's values along its axis, excluding null values.",
+            'combine': 'none',
+        },
+        'max': {
+            'display_name': 'Maximum',
+            'description': "Largest of the metric's values along its axis, excluding null values.",
+            'combine': 'none',
+        },
+        'median': {
+            'display_name': 'Median',
+            'description': "Median of the metric's values along its axis, excluding null values.",
+            'combine': 'none',
+        },
+        'value': {
+            'display_name': 'Value',
+            'description': "The metric's single value for the scoring call, computed over the whole context.",
+            'combine': 'mean',
+        },
+        'ratio_of_sums': {
+            'display_name': 'Ratio of sums',
+            'description': "Sum of the metric's numerator over the scored perturbations divided by the sum of its denominator, over the perturbations where both are finite.",
+            'combine': 'mean',
+        },
+    }
+    assert AXES == {
+        'perturbation': {
+            'display_name': 'Perturbation',
+            'description': 'One perturbation of the scored context, labeled as in the input data.',
+        },
+    }
+    assert FACETS == {
+        'family': {
+            'display_name': 'Family',
+            'description': 'The topic group of the metric.',
+        },
+        'kind': {
+            'display_name': 'Input',
+            'description': 'What the metric reads: a differential-expression table (de), pseudobulk expression profiles (anndata), or single cells (cell).',
+        },
+        'de_method': {
+            'display_name': 'DE method',
+            'description': 'The differential-expression test that produced the DE tables.',
+        },
+    }
+
+
+def test_context_declarations_match_approved_text():
+    assert CONTEXT_STATISTICS == {
+        'value': {
+            'display_name': 'Value',
+            'description': "The metric's value over the whole test set of the scoring call: all its contexts, or all its context pairs.",
+            'combine': 'mean',
+        },
+        'floor': {
+            'display_name': 'Floor',
+            'description': "The metric's value for a prediction without skill, from its definition: 0, or 0.5 for the direction accuracy.",
+            'combine': 'mean',
+        },
+        'replicate': {
+            'display_name': 'Split-half replicate',
+            'description': "The mean of the metric's two values when one half of each context's real cells is scored as the prediction against the other half and the other way round: a half-depth reference value of the real data, not a ceiling.",
+            'combine': 'mean',
+        },
+    }
+    assert CONTEXT_AXES == {
+        'context': {
+            'display_name': 'Context',
+            'description': 'One context (cell line) of the test set, named as in the scoring call.',
+        },
+        'context_pair': {
+            'display_name': 'Context pair',
+            'description': 'One pair of contexts of the test set, written as a JSON array of the two context names in sorted order.',
+        },
+    }
+    assert CONTEXT_FACETS == {
+        'family': {
+            'display_name': 'Family',
+            'description': 'The topic group of the metric.',
+        },
+        'reason': {
+            'display_name': 'Missing-value reason',
+            'description': "Why the metric's value is null, as the scorer reports it.",
+        },
+    }

@@ -1053,6 +1053,7 @@ def score_cellstream(pred, real, *, config=None, mem_budget, outdir=None, write_
     finally:
         pred_store.close()
     comparator = _norm.resolve_comparator(
+        expr_pseudobulk=cfg.expr_pseudobulk,
         version=cfg.version,
         pred_input_type=pred_itype,
         real_input_type=real_itype,

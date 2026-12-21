@@ -288,12 +288,13 @@ def test_score_streaming_cell_anndata_parity_cpu(cell_pair):
     _assert_parity(got, want)
 
 
-@pytest.mark.parametrize("version,expected", [
-    ("v2", "bulk_lognorm"),
-    ("v1", "lognorm"),
+@pytest.mark.parametrize("version,pseudobulk,expected", [
+    ("v2", {}, "cell_mean_lognorm"),                               # the v2 default
+    ("v2", {"expr_pseudobulk": "group_sum"}, "bulk_lognorm"),
+    ("v1", {}, "lognorm"),
 ])
 def test_cell_streaming_writer_stamps_the_resolved_comparator(
-        tmp_path, cell_pair, version, expected):
+        tmp_path, cell_pair, version, pseudobulk, expected):
     from cell_eval2.config import EvalConfig
     from cell_eval2.scale import score_streaming_cell
 
@@ -302,7 +303,7 @@ def test_cell_streaming_writer_stamps_the_resolved_comparator(
     score_streaming_cell(
         cp, cr,
         config=EvalConfig(metrics=["mae"], device="cpu", input_type="counts",
-                          version=version),
+                          version=version, **pseudobulk),
         partial_out=str(parts),
     )
     meta = json.loads((parts / "all.json").read_text())

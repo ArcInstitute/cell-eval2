@@ -12,7 +12,8 @@ import yaml
 
 from .baseline import _degenerate_metrics, build_run_meta, write_json_meta
 from .ceiling import compute_ceiling
-from .config import NO_TARGET_GENE_WILDCARD, EvalConfig
+from .config import NO_TARGET_GENE_WILDCARD, EvalConfig, load_config_yaml
+from .norm import COMPARATORS
 from .evaluation_results import (FILENAME, build_document, load_document, no_document_reason,
                                  remove_stale_document, write_document)
 from .run import (_cell_archive_pert_col, _compute_metrics_with_facts, aggregate_metrics_wide,
@@ -96,7 +97,7 @@ def _apply_set_overrides(cfg: EvalConfig, overrides: list[str]) -> EvalConfig:
                 f"set a field within it (e.g. {path}.<field>=...)"
             )
         try:
-            cur[keys[-1]] = yaml.safe_load(raw)
+            cur[keys[-1]] = load_config_yaml(raw)
         except yaml.YAMLError as e:
             raise SystemExit(f"--set: malformed YAML value in {item!r}: {e}") from None
     try:
@@ -368,7 +369,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--side", required=True, choices=["real", "pred"])
     pc.add_argument("--adata", required=True, help="h5ad path for the chosen side")
     pc.add_argument("--de", default=None, help="DE table (CSV/parquet) for the chosen side")
-    pc.add_argument("--comparator", choices=["bulk_lognorm", "lognorm"], default=None,
+    pc.add_argument("--comparator", choices=COMPARATORS, default=None,
                     help="run-scoped expression comparator for this one-sided cache warm")
     _add_config_flags(pc)
 
@@ -506,11 +507,69 @@ def _build_parser() -> argparse.ArgumentParser:
                        "DE. Prints a JSON report")
     cache_doctor.add_argument("root", help="the ground-truth cache root to check")
 
+    context = sub.add_parser("context", help="score a whole multi-context count test set")
+    context.add_argument("--context", action="append", nargs=3, required=True,
+                         metavar=("NAME", "REAL", "PRED"), help="context name and real/predicted count inputs; repeatable")
+    context.add_argument("-o", "--outdir", required=True)
+    context.add_argument("--pert-col", default="target")
+    context.add_argument("--control", default="non-targeting")
+    gene_map = context.add_mutually_exclusive_group()
+    gene_map.add_argument("--target-gene-map", metavar="FILE", help="YAML or JSON mapping label to gene or null")
+    gene_map.add_argument("--no-target-genes", action="store_true", help="exclude no target genes")
+    context.add_argument("--snr-eta", type=float, nargs="+", default=[0.9])
+    context.add_argument("--snr-cpm", type=float, default=5.0)
+    context.add_argument("--seed", type=int, default=0)
+    context.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
+    context.add_argument("--allow-fractional-counts", action="store_true")
+    context.add_argument("--set", dest="set_overrides", action="append", default=[],
+                         metavar="de.KEY=VALUE", help="DE parameter override; repeatable")
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = _build_parser().parse_args(argv)
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "context":
+        from .context import ContextParams, score_context
+
+        names = [name for name, _, _ in args.context]
+        if len(set(names)) != len(names):
+            parser.error("duplicate context names")
+        for override in args.set_overrides:
+            if not override.partition("=")[0].strip().startswith("de."):
+                parser.error("context --set accepts only de.KEY=VALUE overrides")
+        target_gene_map = {"*": None} if args.no_target_genes else None
+        if args.target_gene_map:
+            try:
+                with open(args.target_gene_map, encoding="utf-8") as handle:
+                    target_gene_map = yaml.safe_load(handle)
+            except (OSError, yaml.YAMLError) as exc:
+                parser.error(f"cannot read target-gene mapping: {exc}")
+            if not isinstance(target_gene_map, dict) or any(
+                not isinstance(k, str) or (v is not None and not isinstance(v, str))
+                for k, v in target_gene_map.items()
+            ):
+                parser.error("target-gene mapping must map string labels to gene strings or null")
+        cfg = _apply_set_overrides(EvalConfig(pert_col=args.pert_col, control=args.control), args.set_overrides)
+        try:
+            params = ContextParams(pert_col=args.pert_col, control=args.control, de=cfg.de,
+                                   target_gene_map=target_gene_map, snr_eta=tuple(args.snr_eta),
+                                   snr_cpm=args.snr_cpm, seed=args.seed, device=args.device,
+                                   allow_fractional_counts=args.allow_fractional_counts)
+            result = score_context({name: (real, pred) for name, real, pred in args.context},
+                                   params=params, outdir=args.outdir)
+        except ValueError as exc:
+            parser.error(str(exc))
+        for name in ("context_slope", "context_dda"):
+            row = result.results.filter(pl.col("metric") == name).row(0, named=True)
+            print(f"{name}: {row['value']:.6g} (replicate {row['replicate']:.6g})")
+        if result.document is not None:
+            print("wrote evaluation_results.json")
+        else:
+            print(f"evaluation_results.json not written: one SNR threshold per document (got {len(params.snr_eta)})")
+        return
 
     if args.command == "run":
         replay_doc = None

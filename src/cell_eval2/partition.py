@@ -56,7 +56,8 @@ def select_subset(perts, *, subset=None, fraction=None, index=None):
 #:     itself, so a future retune moves the payload with no bump to remember.
 #: 6 = `metric_real_gate` and `real_gate_semantics` added (#391).
 #: 7 = `no_target_gene_semantics` added (#397).
-_PARTIAL_SEMANTICS_SCHEMA = 7      # 2->3 #172, 3->4 the purity floor, 4->5 #271, 5->6 #391, 6->7 #397
+#: 8 = `roc_auc_clip_semantics` added (#420).
+_PARTIAL_SEMANTICS_SCHEMA = 8      # 2->3 #172, 3->4 floor, 4->5 #271, 5->6 #391, 6->7 #397, 7->8 #420
 
 #: The sidecar key. Named for what it is rather than for the digest, because `aggregate_partials`
 #: reports the differing PAYLOADS on a mismatch -- a bare hash would say only "these disagree".
@@ -191,8 +192,8 @@ def result_semantics(names, *, comparator: str) -> dict:
     from .metrics.direction import REACH_PURITY_FLOOR
     from .run import (_DE_RESULT_SEMANTICS, _GROUPED_SUM_REDUCTION_SEMANTICS,
                       _NO_TARGET_GENE_SEMANTICS, _ONTARGET_EXCLUSION_SEMANTICS,
-                      _PDS_EXCLUSION_SEMANTICS, _REAL_GATE_SEMANTICS, effective_normalization,
-                      metric_agg)
+                      _PDS_EXCLUSION_SEMANTICS, _REAL_GATE_SEMANTICS, _ROC_AUC_CLIP_SEMANTICS,
+                      effective_normalization, metric_agg)
 
     ordered = sorted(set(names))
     specs = {n: CATALOG.get(_NAME_TO_CANONICAL.get(n, n)) for n in ordered}
@@ -247,6 +248,10 @@ def result_semantics(names, *, comparator: str) -> dict:
         # partial records the same `config_hash` across the change, so a directory straddling it
         # would reduce a "*"-keyed map read two ways under one metric name.
         "no_target_gene_semantics": _NO_TARGET_GENE_SEMANTICS,
+        # #420: `roc_auc` is clipped to [0, 1]. A partial written before can hold a perfect
+        # separation's 1.0000000000000004, and no field above sees the change. Unconditional like
+        # its siblings, though the result cache scopes it to runs that select `de_*_roc_auc`.
+        "roc_auc_clip_semantics": _ROC_AUC_CLIP_SEMANTICS,
     }
 
 

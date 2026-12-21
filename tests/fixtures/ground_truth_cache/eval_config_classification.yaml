@@ -175,6 +175,9 @@ fields:
     semantic_key: fdr_scope
     resolved: false
     reason: passed to compute_de; changes p_adj. _require_partition_config forces per_pert on this path, so it is a constant here, kept for cross-path safety
+  de.lfc_nmae_clip:
+    class: excluded
+    reason: de_lfc_nmae metric-time clip; compute_de never reads it
   de.auc_pval_floor:
     class: excluded
     reason: AUC metric floor applied downstream; _require_partition_config even rewrites it (min_nonzero -> preserve) without touching DE
@@ -190,6 +193,8 @@ fields:
   bulk_target_sum:
     class: excluded
     reason: bulk_lognorm comparator target for pseudobulk expression metrics; compute_de never reads it
+  cell_mean_target_sum: {class: excluded, reason: "cell_mean expression pseudobulk scale; compute_de never reads it"}
+  expr_pseudobulk: {class: excluded, reason: "expression-metric pseudobulk (group_sum, later cell_mean); compute_de never reads it"}
 # §9.1 keys that are NOT EvalConfig fields. Each must be produced by the builder from the
 # named source. `precision` (approved 2026-09-16) is the dtype in which the DE backend consumes
 # expression values -- "float32" for gpudge, which ranks float32 values on the GPU; its float64

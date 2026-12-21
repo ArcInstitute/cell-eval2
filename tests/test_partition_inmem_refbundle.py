@@ -233,6 +233,7 @@ def _write_bundle_with_target(d, target_sum, **kw):
     man["normalize_target_sum"] = target_sum
     man["comparator"] = resolved_comparator(_cfg())
     man["bulk_target_sum"] = _cfg().bulk_target_sum
+    man["cell_mean_target_sum"] = _cfg().cell_mean_target_sum
     # #181: the semantic subset, or _check_bundle_semantics refuses the bundle as unverifiable
     # before anything downstream runs.
     man[partition_inmem.BUNDLE_SEMANTICS_KEY] = partition_inmem._bundle_semantics(_cfg())
@@ -835,9 +836,9 @@ def test_an_anndata_only_selection_is_not_refused_for_a_controls_SPACE(tmp_path,
     # also pass if the guard ran and happened to accept.
     monkeypatch.setattr(partition_inmem, "_check_control_space",
                         lambda *a, **k: (_ for _ in ()).throw(_GuardRan()))
-    # The anndata path then fails on this fixture's missing bulk_lognorm npz, which is fine -- the
+    # The anndata path then fails on this fixture's missing cell_mean_lognorm npz, which is fine -- the
     # assertion is that it got there without the control-space guard firing.
-    with pytest.raises(FileNotFoundError, match="real_pseudobulk_bulk_lognorm"):
+    with pytest.raises(FileNotFoundError, match="real_pseudobulk_cell_mean_lognorm"):
         partition_inmem.score_piece(_de_piece(), d, config=cfg, bundle=bundle,
                                     comparator=resolved_comparator(cfg))
 
@@ -946,6 +947,6 @@ def test_the_pred_control_builder_stamps_the_key_a_rebuild_drops(tmp_path, monke
 
     cfg = replace(_cfg(target_sum=1e6, control_source="pred"), metrics=["expr_mae"])
     partition_inmem._build_pred_control_reference_core(
-        _CtrlSource(), config=cfg, cache_dir=d, input_type="counts", comparator="bulk_lognorm")
+        _CtrlSource(), config=cfg, cache_dir=d, input_type="counts", comparator="cell_mean_lognorm")
     with open(p, encoding="utf-8") as fh:
         assert json.load(fh)[partition_inmem.PRED_CONTROL_TYPE_KEY] == "counts"

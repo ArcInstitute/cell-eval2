@@ -6,28 +6,47 @@ import anndata as ad
 import numpy as np
 from scipy.sparse import issparse
 
+from .config import EXPR_PSEUDOBULKS
+from .moments import PSEUDOBULK_COMPARATORS as PSEUDOBULK_COMPARATORS
+
 logger = logging.getLogger(__name__)
 
 INPUT_TYPES = ("counts", "lognorm")
-NORMALIZATIONS = ("counts", "normalized", "lognorm", "bulk_lognorm")
+NORMALIZATIONS = ("counts", "normalized", "lognorm", "bulk_lognorm", "cell_mean_lognorm")
+COMPARATORS = ("lognorm", "bulk_lognorm", "cell_mean_lognorm")
 
 #: The token a catalog entry declares when it wants "whatever this version's expression
 #: comparator is". Never an accumulator key -- `resolve_comparator` turns it into one.
 EXPR_COMPARATOR = "expr_comparator"
 
 
-def resolve_comparator(*, version: str, pred_input_type: str, real_input_type: str) -> str:
+def resolve_comparator(*, version: str, pred_input_type: str, real_input_type: str,
+                       expr_pseudobulk: str = "cell_mean") -> str:
     """The concrete space an ``EXPR_COMPARATOR`` metric is computed in, for this run.
 
-    ``bulk_lognorm`` (issue #264) needs raw counts on BOTH sides:
+    ``expr_pseudobulk`` defaults to ``EvalConfig``'s default, ``cell_mean``, so a caller written
+    for 0.22.0, which passes only the version and the input types, keeps working and gets the
+    comparator of the default config. A caller whose config sets another value must pass it (the
+    ``vcc2026`` preset sets ``group_sum``).
 
-    * ``v1`` never moves -- it reproduces cell-eval/VCC, pinned by ``tests/test_v1_gate.py``.
-    * Counts are unrecoverable from lognorm input (``to_normalization`` says exactly that for
-      ``target="counts"``), so a lognorm side cannot supply ``P_g = sum_c y_cg``.
-    * A counts-real / lognorm-pred run is a SUPPORTED path (``partition_inmem.py:210``).
-      Resolving per side would put the two bulks in different spaces and the metric would
-      compare incompatible quantities silently, so an asymmetric run falls back for BOTH
-      sides to the only space they share.
+    Three outcomes, one for BOTH sides:
+
+    * ``v1`` -> ``lognorm``, always. It reproduces cell-eval/VCC, pinned by
+      ``tests/test_v1_gate.py``; ``expr_pseudobulk`` is inert there.
+    * ``v2`` + ``expr_pseudobulk="cell_mean"`` -> ``cell_mean_lognorm`` for EVERY input pairing
+      (spec 2026-11-26 §4.1, D36 a). Each cell is divided by its own full-panel library, and a
+      lognorm cell's composition is recovered exactly as ``expm1(x) / row sum`` whatever target
+      it was normalized to, so counts, lognorm and mixed pairs share one comparator and nothing
+      falls back (no #288 warning).
+    * ``v2`` + ``expr_pseudobulk="group_sum"`` -> ``bulk_lognorm`` (issue #264), which needs raw
+      counts on BOTH sides:
+
+      * Counts are unrecoverable from lognorm input (``to_normalization`` says exactly that for
+        ``target="counts"``), so a lognorm side cannot supply ``P_g = sum_c y_cg``.
+      * A counts-real / lognorm-pred run is a SUPPORTED path (``partition_inmem.py:210``).
+        Resolving per side would put the two bulks in different spaces and the metric would
+        compare incompatible quantities silently, so an asymmetric run falls back for BOTH
+        sides to the only space they share, ``lognorm``.
 
     The fallback is self-consistent rather than a patch: ``lognorm`` is a per-cell mean and
     ``moments.trace_over_n_for`` is exact for a per-cell mean. The old comparator and the old
@@ -35,21 +54,25 @@ def resolve_comparator(*, version: str, pred_input_type: str, real_input_type: s
 
     ⚠️ This is a RUN-level decision. Every caller that has only one side (``precompute_cache``,
     the standalone reference builders) must be GIVEN the resolved value, never resolve its
-    own -- see Task 7.
+    own; ``check_one_sided_comparator`` refuses one that does not match the config.
 
-    ⚠️ **An ASYMMETRIC v2 run warns (issue #288).** The fallback is correct, but it is not free:
-    the two comparators disagree by +0.8 to +1.4 on ``expr_mse_unbiased_capped_norm`` for the
-    SAME predicted expression, declared two ways -- and the gap is largest where the prediction
-    is best, because it is the ``lognorm`` concavity deficit (#258/#260) rather than a measure of
-    accuracy. That is worth a line in the log for a run that did not ask for it. v1 does not
-    warn: it never had the group-sum comparator to fall off, so there is no surprise to report.
-    Not reachable under ``vcc2026``, which pins ``input_type: counts`` and
-    ``autodetect_input_type: false`` inside the frozen rule.
+    ⚠️ **An ASYMMETRIC v2 ``group_sum`` run warns (issue #288).** The fallback is correct, but it
+    is not free: the two comparators disagree by +0.8 to +1.4 on
+    ``expr_mse_unbiased_capped_norm`` for the SAME predicted expression, declared two ways -- and
+    the gap is largest where the prediction is best, because it is the ``lognorm`` concavity
+    deficit (#258/#260) rather than a measure of accuracy. That is worth a line in the log for a
+    run that did not ask for it. v1 does not warn: it never had the group-sum comparator to fall
+    off, so there is no surprise to report. Not reachable under ``vcc2026``, which pins
+    ``input_type: counts`` and ``autodetect_input_type: false`` inside the frozen rule.
     """
+    if expr_pseudobulk not in EXPR_PSEUDOBULKS:
+        raise ValueError(f"expr_pseudobulk must be one of {EXPR_PSEUDOBULKS}, got {expr_pseudobulk!r}")
     for name, value in (("pred_input_type", pred_input_type),
                         ("real_input_type", real_input_type)):
         if value not in INPUT_TYPES:
             raise ValueError(f"{name} must be one of {INPUT_TYPES}, got {value!r}")
+    if version == "v2" and expr_pseudobulk == "cell_mean":
+        return "cell_mean_lognorm"
     if version == "v2" and pred_input_type == "counts" and real_input_type == "counts":
         return "bulk_lognorm"
     if version == "v2" and pred_input_type != real_input_type:
@@ -72,6 +95,28 @@ def resolve_comparator(*, version: str, pred_input_type: str, real_input_type: s
             pred_input_type, real_input_type,
         )
     return "lognorm"
+
+
+def check_one_sided_comparator(comparator, *, version, expr_pseudobulk,
+                               effective_input_type=None, caller) -> None:
+    """Refuse a one-sided caller's comparator that its config could not have resolved.
+
+    ``cell_mean_lognorm`` exactly when the config is v2 + ``cell_mean``; ``bulk_lognorm`` needs
+    v2 ``group_sum`` and a counts local side; ``lognorm`` needs v1 or v2 ``group_sum`` (the #288
+    fallback). A mismatch would score in one space while the config's identity describes
+    another: under ``group_sum`` the inert ``cell_mean_target_sum`` is left out of every digest,
+    so partials scored at two target sums would aggregate (spec 2026-11-26 §4.4).
+    """
+    if comparator not in COMPARATORS:
+        raise ValueError(f"{caller} comparator must be one of {COMPARATORS}, got {comparator!r}")
+    if comparator in PSEUDOBULK_COMPARATORS and version != "v2":
+        raise ValueError(f"{caller} comparator={comparator!r} requires version='v2', got {version!r}")
+    active = version == "v2" and expr_pseudobulk == "cell_mean"
+    if (comparator == "cell_mean_lognorm") != active:
+        raise ValueError(f"{caller} comparator={comparator!r} does not match expr_pseudobulk={expr_pseudobulk!r}")
+    if comparator == "bulk_lognorm" and effective_input_type not in (None, "counts"):
+        raise ValueError(f"{caller} comparator='bulk_lognorm' requires a counts local side, but "
+                         f"its effective input type is {effective_input_type!r}")
 
 
 def _n_elements(X) -> int:
@@ -796,11 +841,11 @@ def to_normalization(
     """Convert to the target normalization, raising on irrecoverable conversions."""
     if target not in NORMALIZATIONS:
         raise ValueError(f"target must be one of {NORMALIZATIONS}, got {target!r}")
-    if target == "bulk_lognorm":
+    if target in PSEUDOBULK_COMPARATORS:
         raise ValueError(
-            "bulk_lognorm is a PSEUDOBULK-level normalization -- log1p of the CPM of the "
-            "group sum -- so it is not defined on a single cell and cannot be produced by "
-            "to_normalization. Build it through prep.pseudobulk_bulk_lognorm or the "
+            f"{target} is a PSEUDOBULK-level normalization -- a transform of the "
+            "group sum of counts or cell fractions -- so it cannot be produced by "
+            "to_normalization. Build it through the prep pseudobulk functions or the "
             "accumulator paths in streaming_bulk/gpu.bulk (issue #264)."
         )
     if target == "lognorm":

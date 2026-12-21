@@ -328,11 +328,15 @@ CSV reports each metric's margin over that comparator plus `avg_score`; §6a of
 
 ---
 
-### 2c. How high can any model score? The data ceiling
+### 2c. How well would a repeat score? The data ceiling (legacy)
 
 §2b gives a metric a comparator at the trivial end. The **data ceiling** gives it one at the other
-end: an estimate of how high *any* model could score given the sampling noise in the real data
-itself. Nothing about a prediction enters it — the ceiling is a property of the real data alone.
+end: an estimate of how well a full-depth repeat of the experiment would score, given the sampling
+noise in the real data itself. Nothing about a prediction enters it — the ceiling is a property of
+the real data alone. Despite the name, it is **not** how high any model can score (see "What the
+ceiling is not" below). It is also **legacy**: nothing scores against it. Scoring uses the raw
+replicate anchor instead (§6c-bis of [`metrics.md`](metrics.md)), which is defined as a repeat of
+the experiment rather than as a ceiling.
 
 The measurement is a split-half reliability. Each perturbation's cells (and the control's) are
 shuffled and split into two **disjoint** halves of `floor(n/2)` cells; one half is scored as if it
@@ -366,9 +370,20 @@ Read that output as: on this toy dataset, ~50 cells per half cannot reproduce th
 so `de_wilcoxon_overlap`'s estimated reproducibility at this depth is only ≈0.30, while `pds_l1` is
 nearly saturated at ≈0.95. **A low ceiling is a statement about the data's depth, not about the
 model.** Comparing a submission's 0.25 overlap against a ceiling of 0.30 tells a very different
-story than comparing it against 1.0. It is an estimate, not a proved bound — measured on one
-random split, and a model that denoises the reference better than half of it does could score
-above it.
+story than comparing it against 1.0. It is also an estimate from one random split.
+
+**What the ceiling is not: a bound on any model.** A repeat carries its own sampling noise on top
+of the reference's; a model's prediction need not, so a model can score above the ceiling. For the
+three correlation metrics in the list below (`delta_pearson`, `de_wilcoxon_lfc_spearman`,
+`de_wilcoxon_nsig_spearman`) the gap is systematic and has a known size. For an individual
+correlation, the Spearman–Brown-corrected split-half reliability is the noise ceiling for a model's
+explained variance (R²), and its square root the ceiling for the correlation itself (van Bree,
+Styrnal & Hebart 2026, [*PLoS Comput Biol* 22(12): e1014999](https://doi.org/10.1371/journal.pcbi.1014999));
+for the two Spearman metrics this holds approximately. A corrected reliability of 0.49 thus
+corresponds to a correlation ceiling of about 0.70. `delta_pearson` and `de_wilcoxon_lfc_spearman`
+are averaged over perturbations before the correction, so take the square root per perturbation,
+not of the aggregate: §6b of [`metrics.md`](metrics.md) gives the recipe. The other 15 metrics have
+no such formula.
 
 From the CLI, `--ceiling` rides along with a normal run, and `-ap/--adata-pred` becomes optional —
 omit it to compute *only* the ceiling:

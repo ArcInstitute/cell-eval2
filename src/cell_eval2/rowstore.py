@@ -248,6 +248,7 @@ def score_rowstore(staging_dir, *, config=None, mem_budget, output_space="scaled
         art_target_sum = _resolve_artifact_target_sum(art, cfg)
         art_cfg = _replace(cfg, target_sum=art_target_sum)
         comparator = _norm.resolve_comparator(
+            expr_pseudobulk=art_cfg.expr_pseudobulk,
             version=art_cfg.version, pred_input_type=itype, real_input_type=itype,
         )
         real_src = RowStoreBatchSource(art, side="real", pert_col=cfg.pert_col,

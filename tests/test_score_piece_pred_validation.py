@@ -42,8 +42,8 @@ def _score(tmp_path, real, piece, cfg):
 
     cache = tmp_path / f"ref_{len(list(tmp_path.iterdir()))}"
     build_reference(real, config=cfg, cache_dir=str(cache), control_format="h5ad",
-                    comparator="bulk_lognorm")
-    return score_piece(piece, str(cache), config=cfg, comparator="bulk_lognorm")
+                    comparator="cell_mean_lognorm")
+    return score_piece(piece, str(cache), config=cfg, comparator="cell_mean_lognorm")
 
 
 def _piece(pred, transform=None):

@@ -39,6 +39,7 @@ def _adata(X, labels, *, genes=None, sparse=False):
 
 def _counts_cfg(metrics, **kwargs):
     base = dict(
+        expr_pseudobulk="group_sum",
         metrics=metrics,
         pert_col="target",
         control="non-targeting",

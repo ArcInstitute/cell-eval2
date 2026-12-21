@@ -157,7 +157,8 @@ def test_config_field_defaults_to_none_and_is_last():
     cfg = EvalConfig()
     assert cfg.target_gene_map is None
     names = [f.name for f in dataclasses.fields(EvalConfig)]
-    assert names[-2:] == ["target_gene_map", "bulk_target_sum"], (
+    assert names[-4:] == ["target_gene_map", "bulk_target_sum", "expr_pseudobulk",
+                           "cell_mean_target_sum"], (
         "EvalConfig is a plain (not kw_only) dataclass; a new field must be APPENDED "
         "LAST or positional callers shift (config.py:201-203)"
     )
@@ -221,7 +222,7 @@ def test_the_BASELINE_digest_drops_the_map_too_when_inert():
     from cell_eval2.baseline import DIGEST_EXEMPT_FIELDS, config_digest
     from cell_eval2.config import EvalConfig
 
-    cfg = replace(EvalConfig(), metrics=["expr_mae", "delta_pearson"])
+    cfg = replace(EvalConfig(expr_pseudobulk="group_sum"), metrics=["expr_mae", "delta_pearson"])
     assert cfg.target_gene_map is None
     inert = config_digest(cfg, comparator="lognorm")
 
@@ -250,6 +251,9 @@ def test_the_BASELINE_digest_drops_the_map_too_when_inert():
     from cell_eval2.run import effective_normalization
 
     legacy = {k: v for k, v in cfg.to_dict().items() if k not in DIGEST_EXEMPT_FIELDS}
+    # The 0.22.0 payload omits the neutral key (spec 2026-11-26 §3.3).
+    legacy.pop("expr_pseudobulk")
+    legacy.pop("cell_mean_target_sum")
     legacy["comparator"] = "lognorm"
     legacy.pop("target_gene_map")
     names = resolve_metrics(cfg.metrics, version=cfg.version)[0]

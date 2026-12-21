@@ -37,10 +37,11 @@ from .catalog import (
     CATALOG, METRICS_VERSION, _NAME_TO_CANONICAL, derived_policy, is_decisive, resolve_metrics,
 )
 from .cellstream import _sanitize_cell_adata
-from .config import EvalConfig, target_gene_entry
+from .config import EvalConfig, omit_neutral, target_gene_entry
 from .de import load_de_table
 from .distances import resolve_exclusion_columns
 from .io import load_anndata, require_pert_labels
+from .moments import cell_fractions, group_fraction_sums
 from .prep import pseudobulk
 from .scoring import denominator, is_degenerate
 from .run import _close_backed, effective_normalization   # build_run_meta's backed
@@ -102,6 +103,8 @@ class GenericProfile:
     n_perturbations: int
     exclude_target_gene: bool
     n_excluded: int
+    space: Literal["counts", "fractions"] = "counts"
+    input_type: Literal["counts", "lognorm"] = "counts"
 
 
 def generic_response_profile(
@@ -111,6 +114,8 @@ def generic_response_profile(
     control: str,
     exclude_target_gene: bool = True,
     target_gene_map: dict[str, str | None] | None = None,
+    space: Literal["counts", "fractions"] = "counts",
+    input_type: Literal["counts", "lognorm"] = "counts",
 ) -> GenericProfile:
     """Mean per-perturbation pseudobulk of ``real``, over non-control perturbations.
 
@@ -143,12 +148,15 @@ def generic_response_profile(
     return _profile_from_adata(
         _materialize_reference(real), pert_col=pert_col, control=control,
         exclude_target_gene=exclude_target_gene, target_gene_map=target_gene_map,
+        space=space, input_type=input_type,
     )
 
 
 def _profile_from_adata(
     adata, *, pert_col: str, control: str, exclude_target_gene: bool,
     target_gene_map: dict[str, str | None] | None = None,
+    space: Literal["counts", "fractions"] = "counts",
+    input_type: Literal["counts", "lognorm"] = "counts",
 ) -> GenericProfile:
     """``generic_response_profile`` on an already-open handle (the orchestrator owns one)."""
     if pert_col not in adata.obs.columns:
@@ -168,7 +176,14 @@ def _profile_from_adata(
         )
 
     genes = np.asarray(adata.var.index.values).astype(str)
-    perts, means = pseudobulk(adata, pert_col)
+    if space == "fractions":
+        perts, codes = np.unique(labels_all, return_inverse=True)
+        sums, counts, _ = group_fraction_sums(adata.X, codes, len(perts), input_type=input_type)
+        means = sums / counts[:, None]
+    elif space == "counts":
+        perts, means = pseudobulk(adata, pert_col)
+    else:
+        raise ValueError(f"unknown profile space: {space!r}")
     perts = np.asarray(perts).astype(str)
 
     keep = perts != control
@@ -241,9 +256,18 @@ def _profile_from_adata(
                 "perturbs most strongly -- and this profile is the 0 END of the competition "
                 f"scale. {e}"
             ) from e
-        for i, j in cols.items():
-            total[j] -= bulk[i, j]
-            count[j] -= 1.0
+        if space == "fractions":
+            # Sum retained contributions directly: subtraction can leave signed
+            # roundoff at exact zeros, changing support or invalidating the fit.
+            keep = np.ones(bulk.shape, dtype=bool)
+            for i, j in cols.items():
+                keep[i, j] = False
+            total = (bulk * keep).sum(axis=0)
+            count = keep.sum(axis=0)
+        else:
+            for i, j in cols.items():
+                total[j] -= bulk[i, j]
+                count[j] -= 1.0
         n_excluded = len(cols)
 
         # NEWLY REACHABLE through the map, and silent without this guard: `count[j]` counts
@@ -262,12 +286,18 @@ def _profile_from_adata(
                 "not target them, or pass exclude_target_gene=False."
             )
 
+    values = total / count
+    if space == "fractions":
+        if not np.isfinite(values).all() or values.sum() <= 0:
+            raise ValueError("fraction profile has no positive finite mass")
+        values = values / values.sum()
     return GenericProfile(
-        values=total / count,
+        values=values,
         genes=genes,
         n_perturbations=n,
         exclude_target_gene=exclude_target_gene,
         n_excluded=n_excluded,
+        space=space, input_type=input_type,
     )
 
 
@@ -309,6 +339,110 @@ def _emission_scale(profile_values, control_pseudobulk, genes) -> tuple[np.ndarr
         "r_median_nonzero": float(np.median(positive)) if positive.size else 0.0,
     }
     return scale, diagnostics
+
+
+#: Rows per block of the cell-space tile emission (bounds its fp64 temporaries).
+_TILE_BLOCK_ROWS = 2048
+
+
+def _fraction_pool(control_X, target):
+    """Fixed pool: positive-library rows touching the target's support."""
+    X = sp.csr_matrix(control_X, dtype=np.float64, copy=True)
+    X.sum_duplicates()
+    libraries = np.asarray(X.sum(axis=1)).ravel()
+    # O(nnz) over the stored values, never a CSR column slice (Gemini, #439): a row is on the
+    # support when it stores a POSITIVE value in a support column (an explicit stored zero is
+    # not expression).
+    in_support = np.asarray(target) > 0
+    on_support = np.zeros(X.shape[0], dtype=bool)
+    hits = in_support[X.indices] & (X.data > 0)
+    on_support[np.repeat(np.arange(X.shape[0]), np.diff(X.indptr))[hits]] = True
+    keep = (libraries > 0) & on_support
+    return X[keep], {
+        "n_control_zero_library_excluded": int((libraries <= 0).sum()),
+        "n_control_off_support_excluded": int(((libraries > 0) & ~on_support).sum()),
+    }
+
+
+def _fit_fraction_scale(control_X, target, *, tol=1e-6, max_iter=1000) -> tuple[np.ndarray, dict]:
+    """Fit the control POOL's mean fractions, retaining the best safe fp32 emission.
+
+    Every candidate is count-normalized before evaluation. Fitting resampled groups
+    instead would remove the sampling variance that the jackknife must estimate.
+    ``genes_control_zero`` contains column positions; the emitter supplies gene names.
+    """
+    target = np.asarray(target, dtype=np.float64).ravel()
+    if not np.isfinite(target).all() or np.any(target < 0) or target.sum() <= 0:
+        raise ValueError("fraction profile has no positive finite mass")
+    if tol <= 0 or not np.isfinite(tol) or max_iter < 1:
+        raise ValueError("tol must be positive and finite and max_iter must be positive")
+    target = target / target.sum()
+    pool, diagnostics = _fraction_pool(control_X, target)
+    if pool.shape[0] == 0:
+        raise ValueError("empty control pool or no reachable target mass")
+    # Pool rows touch the target support, so reduceat cannot encounter empty rows.
+    assert np.all(np.diff(pool.indptr) > 0)
+    gene_sums = np.asarray(pool.sum(axis=0)).ravel()
+    reachable = gene_sums > 0
+    reachable_mass = float(target[reachable].sum())
+    if reachable_mass <= 0:
+        raise ValueError("no reachable target mass")
+    fitted_target = np.where(reachable, target / reachable_mass, 0.0)
+    support = fitted_target > 0
+    fractions = np.asarray(cell_fractions(pool).mean(axis=0)).ravel()
+    scale = np.zeros_like(target)
+    scale[support] = fitted_target[support] / fractions[support]
+    pool_total = float(gene_sums.sum())
+    best = None
+    best_residual = float("inf")
+    history = []
+    stop = "max_iter"
+    for iteration in range(1, max_iter + 1):
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            scale *= pool_total / np.dot(gene_sums, scale)
+            data32 = (pool.data * scale[pool.indices]).astype(np.float32)
+            totals32 = np.add.reduceat(data32, pool.indptr[:-1])
+            totals = np.asarray(pool @ scale).ravel()
+            eligible = (np.isfinite(scale).all() and np.isfinite(totals).all()
+                        and (totals > 0).all() and np.isfinite(data32).all()
+                        and np.isfinite(totals32).all() and (totals32 > 0).all())
+            if not eligible:
+                stop = "ineligible"
+                break
+            denominator = np.asarray(pool.T @ (1.0 / totals)).ravel() / pool.shape[0]
+            mean = scale * denominator
+            residual = float(np.abs(mean - fitted_target).sum())
+        if not np.isfinite(residual):
+            stop = "ineligible"
+            break
+        if residual < best_residual:
+            best, best_residual = scale.copy(), residual
+        history.append(best_residual)
+        if residual <= tol:
+            stop = "converged"
+            break
+        if len(history) > 20 and best_residual >= history[-21] * (1 - 1e-3):
+            stop = "stagnated"
+            break
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            scale[support] = fitted_target[support] / denominator[support]
+    if best is None:
+        raise ValueError("fraction fit stopped before any eligible float32 emission iterate")
+    positive = best[best > 0]
+    diagnostics.update({
+        "fit_iterations": iteration,
+        "fit_l1_residual": best_residual,
+        "fit_converged": stop == "converged",
+        "fit_stop": stop,
+        "profile_mass_unreachable": float(target[~reachable].sum()),
+        "n_genes_control_zero": int((~reachable).sum()),
+        "genes_control_zero": np.flatnonzero(~reachable).tolist(),
+        "r_max": float(best.max()),
+        "r_median_nonzero": float(np.median(positive)),
+    })
+    if stop != "converged":
+        logger.warning("fraction baseline fit stopped: %s; L1 residual=%g", stop, best_residual)
+    return best, diagnostics
 
 
 def _emit_scaled_resample(
@@ -502,6 +636,38 @@ def _prediction_from_adata(
     # in-memory sparse X yields a SparseCSRMatrixView, for which scipy.issparse IS True.
     ctrl_X = adata[ctrl_mask].X
 
+    if profile.space == "fractions" and emit == "tile":
+        # Row blocks (Copilot, #439): the output is the dense float32 the legacy tile builds,
+        # but no whole-matrix fp64 copy of the template and no dense fp64 [n, G] intermediate.
+        # Duplicates are summed BEFORE expm1: a duplicate lognorm coordinate holds a + b, whose
+        # depth is expm1(a + b), not expm1(a) + expm1(b).
+        X = np.empty((adata.n_obs, adata.n_vars), dtype=np.float32)
+        src = adata.X
+        # A CSR template is sliced through its indptr (Gemini, #439): scipy's src[start:stop]
+        # extracts, validates, then copies again for the dtype -- 3.2x slower over 180M nnz in
+        # 2,048-row blocks (measured). Both paths COPY: the block is mutated below.
+        csr = sp.issparse(src) and src.format == "csr"
+        for start in range(0, adata.n_obs, _TILE_BLOCK_ROWS):
+            stop = min(start + _TILE_BLOCK_ROWS, adata.n_obs)
+            if csr:
+                lo, hi = src.indptr[start], src.indptr[stop]
+                block = sp.csr_matrix((src.data[lo:hi].astype(np.float64),
+                                       src.indices[lo:hi].copy(), src.indptr[start:stop + 1] - lo),
+                                      shape=(stop - start, src.shape[1]))
+            else:
+                block = sp.csr_matrix(src[start:stop], dtype=np.float64, copy=True)
+            block.sum_duplicates()
+            if profile.input_type == "lognorm":
+                np.expm1(block.data, out=block.data)
+            rows = np.asarray(block.sum(axis=1)).ravel()[:, None] * profile.values[None, :]
+            if profile.input_type == "lognorm":
+                np.log1p(rows, out=rows)
+            X[start:stop] = rows.astype(np.float32)
+        dense_ctrl = ctrl_X.toarray() if sp.issparse(ctrl_X) else np.asarray(ctrl_X)
+        X[ctrl_mask] = dense_ctrl.astype(np.float32, copy=False)
+        return ad.AnnData(X=X, obs=adata.obs.copy(), var=adata.var.copy(),
+                          uns={"baseline_emission": {"emit": "tile"}})
+
     if emit == "tile":
         # This is intentionally the pre-#234 implementation byte for byte: np.tile creates
         # dense float32 output and sparse control rows are densified before assignment.
@@ -519,17 +685,25 @@ def _prediction_from_adata(
     # accumulates in float32. Over 40,000 values near 1e3 -- the regime of VCC's 38,176-cell
     # control pool -- that costs 5.8e-02 of absolute error against 6.8e-13 with the recast.
     # ctrl_pb is the DENOMINATOR of r, so the error would propagate into every emitted cell.
-    if sp.issparse(ctrl_X):
-        ctrl_pb = np.asarray(ctrl_X.astype(np.float64).mean(axis=0)).ravel()
+    emission_pool = ctrl_X
+    if profile.space == "fractions":
+        if profile.input_type == "lognorm":
+            raise ValueError('emit="dispersed" is defined for counts input only')
+        scale, scale_diag = _fit_fraction_scale(ctrl_X, profile.values)
+        scale_diag["genes_control_zero"] = genes[scale_diag["genes_control_zero"]].tolist()
+        emission_pool, _ = _fraction_pool(ctrl_X, profile.values)
     else:
-        ctrl_pb = np.asarray(ctrl_X, dtype=np.float64).mean(axis=0)
-    scale, scale_diag = _emission_scale(profile.values, ctrl_pb, genes)
+        if sp.issparse(ctrl_X):
+            ctrl_pb = np.asarray(ctrl_X.astype(np.float64).mean(axis=0)).ravel()
+        else:
+            ctrl_pb = np.asarray(ctrl_X, dtype=np.float64).mean(axis=0)
+        scale, scale_diag = _emission_scale(profile.values, ctrl_pb, genes)
 
     non_control = sorted(set(labels[~ctrl_mask].tolist()))
     group_positions = [np.flatnonzero(labels == label) for label in non_control]
     group_sizes = [int(rows.size) for rows in group_positions]
     emitted, source, kernel_diag = _emit_scaled_resample(
-        ctrl_X, group_sizes, scale, np.random.default_rng(seed)
+        emission_pool, group_sizes, scale, np.random.default_rng(seed)
     )
     del source  # the library mirrors obs exactly and deliberately exposes no source_cell
     non_control_positions = (np.concatenate(group_positions) if group_positions
@@ -840,7 +1014,7 @@ def config_digest(config: EvalConfig, *, comparator: str, de_real=None) -> str:
     pure spurious cache miss. The two digests share policy only for inputs that move
     per-perturbation numbers, and they are never compared to each other.
     """
-    d = {k: v for k, v in config.to_dict().items() if k not in DIGEST_EXEMPT_FIELDS}
+    d = omit_neutral({k: v for k, v in config.to_dict().items() if k not in DIGEST_EXEMPT_FIELDS})
     d["comparator"] = comparator
     if config.target_gene_map is None:
         # Drop the field when inert, EXACTLY as run._result_config_digest does (#195).
@@ -1244,6 +1418,7 @@ def build_run_meta(config: EvalConfig, real, pred, *, de_real=None, de_pred=None
         finally:
             _close_backed(adata, source)
     comparator = norm.resolve_comparator(
+        expr_pseudobulk=config.expr_pseudobulk,
         version=config.version,
         pred_input_type=effective_types["pred"],
         real_input_type=effective_types["real"],
@@ -1518,10 +1693,17 @@ def build_generic_baseline(
     # (it is dropped there only when None), so before #253/#285 two baselines differing ONLY
     # in the map digested differently and came out numerically identical. Threading it makes
     # the digest describe the artifact again.
+    input_type = _effective_input_type(real_ad, config, side="real")
+    requested_comparator = norm.resolve_comparator(
+        version=config.version, expr_pseudobulk=config.expr_pseudobulk,
+        real_input_type=input_type, pred_input_type=input_type,
+    )
     profile = _profile_from_adata(
         real_ad, pert_col=config.pert_col, control=config.control,
         exclude_target_gene=exclude_target_gene,
         target_gene_map=config.target_gene_map,
+        space="fractions" if requested_comparator == "cell_mean_lognorm" else "counts",
+        input_type=input_type,
     )
     # Effective input type belongs to the REQUESTED config. Locking or baseline_config
     # first would let builder-specific changes influence a precondition on the reference.
@@ -1601,6 +1783,7 @@ def build_generic_baseline(
         "pred": _effective_input_type(pred, effective, side="pred"),
     }
     comparator = norm.resolve_comparator(
+        expr_pseudobulk=effective.expr_pseudobulk,
         version=effective.version,
         pred_input_type=effective_types["pred"],
         real_input_type=effective_types["real"],
@@ -1617,6 +1800,7 @@ def build_generic_baseline(
         "n_genes": int(profile.genes.size),
         "exclude_target_gene": profile.exclude_target_gene,
         "n_excluded": profile.n_excluded,
+        "profile_space": profile.space,
         "emit": emit,
         "seed": int(seed),
         "baseline_emission": pred.uns["baseline_emission"],

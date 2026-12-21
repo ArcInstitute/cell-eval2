@@ -7,8 +7,10 @@ approximate and nothing that needs real cells.
 """
 import math
 
+import numpy as np
 import polars as pl
 import pytest
+from cell_eval2.config import DEFAULT_LFC_NMAE_CLIP
 from cell_eval2.metrics.de import de_lfc_nmae
 
 # 12 genes so the default min_gate_size=10 gate is comfortably cleared.
@@ -92,7 +94,7 @@ def test_exact_prediction_scores_exactly_zero():
 @pytest.mark.parametrize("c", [0.0, 0.5, 1.5, 2.0, -1.0])
 def test_uniform_scaling_is_linear_in_abs_c_minus_one(c):
     """mean|c*x - x| / mean|x| = |c - 1| exactly, for every c."""
-    got = _score(_pred([c * x for x in _LFC]))["A"]
+    got = _score(_pred([c * x for x in _LFC]), lfc_nmae_clip=None)["A"]
     assert got == pytest.approx(abs(c - 1.0), abs=1e-12)
 
 
@@ -100,7 +102,7 @@ def test_uniform_scaling_is_linear_in_abs_c_minus_one(c):
 def test_constant_offset_is_abs_delta_over_mean_abs_real(delta):
     """A SYSTEMATICALLY BIASED rather than noisy predictor -- spec section 7.4 names this
     as untested upstream. mean|x + d - x| / mean|x| = |d| / mean|x|, exactly."""
-    got = _score(_pred([x + delta for x in _LFC]))["A"]
+    got = _score(_pred([x + delta for x in _LFC]), lfc_nmae_clip=None)["A"]
     assert got == pytest.approx(abs(delta) / _MEAN_ABS, abs=1e-12)
 
 
@@ -272,3 +274,140 @@ def test_non_finite_substitution_is_reported(caplog):
         de_lfc_nmae(de_pred=_pred([float("inf")] + list(_LFC[1:])), de_real=_real())
     rendered = " ".join(r.getMessage() for r in caplog.records)
     assert "non-finite" in rendered
+
+
+@pytest.mark.parametrize("clip", [None, DEFAULT_LFC_NMAE_CLIP])
+def test_row_order_of_the_de_tables_does_not_move_a_single_bit(clip):
+    """#415: each per-target mean summed its terms in whatever order the rows reached the
+    `group_by`, so the same two tables in another row order differed in the last bits.
+    `merged` is now sorted by (target, feature), which is unique inside the gate."""
+    rng = np.random.default_rng(415)
+    real_parts, pred_parts = [], []
+    for t in range(8):
+        lfc = rng.normal(0.0, 2.0, size=300)
+        real_parts.append(_real(lfc=lfc.tolist(), target=f"T{t}"))
+        pred_parts.append(_pred((lfc + rng.normal(0.0, 1.0, size=300)).tolist(),
+                                target=f"T{t}"))
+    real, pred = pl.concat(real_parts), pl.concat(pred_parts)
+    ref = de_lfc_nmae(de_pred=pred, de_real=real, lfc_nmae_clip=clip)
+    assert len(ref) == 8
+    for seed in range(6):
+        got = de_lfc_nmae(de_pred=pred.sample(fraction=1.0, shuffle=True, seed=seed),
+                          de_real=real.sample(fraction=1.0, shuffle=True, seed=100 + seed),
+                          lfc_nmae_clip=clip)
+        assert got == ref, seed   # exact: every float compared bit for bit
+
+
+def test_none_preserves_the_base_metric_bits():
+    real = [-7.3, 2.1, -0.4, 6.7, -1.25, 0.3, -2.6, 4.8, -0.9, 1.7, -5.2, 3.4]
+    pred = [-36.4, 1.3, 0.7, 8.2, -0.5, -0.2, -3.1, 2.9, -1.8, 0.6, -6.4, 4.5]
+    got = _score(_pred(pred), _real(real), lfc_nmae_clip=None)["A"]
+    # Measured with the src tree from commit 9a1f9083.
+    assert got.hex() == "0x1.1a8b0059686cfp+0"
+
+
+def test_integer_lfcs_use_fractional_clip_bounds():
+    real = _real([6.0] * 10).with_columns(pl.col("log2_fold_change").cast(pl.Int64))
+    pred = _pred([6.0] * 10).with_columns(pl.col("log2_fold_change").cast(pl.Int64))
+    assert _score(pred, real, lfc_nmae_clip=5.5)["A"] == 0.0
+
+
+def test_integer_real_lfcs_keep_a_nonzero_denominator_at_the_clip_floor():
+    real = _real([1.0] + [0.0] * 9).with_columns(pl.col("log2_fold_change").cast(pl.Int64))
+    assert _score(_pred([0.0] * 10), real, lfc_nmae_clip=0.01) == {"A": 1.0}
+
+
+def test_unsigned_real_lfcs_score_like_floats_at_the_default_clip():
+    real = _real([6.0] + [1.0] * 9).with_columns(pl.col("log2_fold_change").cast(pl.UInt32))
+    pred = _pred([2.0] * 10)
+    floating = real.with_columns(pl.col("log2_fold_change").cast(pl.Float64))
+    assert _score(pred, real) == _score(pred, floating)
+
+
+def test_an_all_zero_gene_is_bounded_by_the_clip():
+    real = [-1.0] * 9 + [-2.0]
+    pred = [-36.0] + real[1:]
+    assert _score(_pred(pred), _real(real), lfc_nmae_clip=None)["A"] == pytest.approx(3.5 / 1.1, rel=1e-12)
+    assert _score(_pred(pred), _real(real), lfc_nmae_clip=5.0)["A"] == pytest.approx(0.4 / 1.1, rel=1e-12)
+
+
+def test_a_real_lfc_beyond_c_is_clipped_in_numerator_and_denominator():
+    real = [-7.0] + [1.0] * 9
+    pred = [-4.0] + real[1:]
+    assert _score(_pred(pred), _real(real), lfc_nmae_clip=None)["A"] == pytest.approx(0.3 / 1.6, rel=1e-12)
+    assert _score(_pred(pred), _real(real), lfc_nmae_clip=5.0)["A"] == pytest.approx(0.1 / 1.4, rel=1e-12)
+
+
+def test_values_beyond_c_saturate():
+    real = [-7.0] + [1.0] * 9
+    for value, want in ((-36.0, 0.0), (-4.0, 0.1 / 1.4)):
+        assert _score(_pred([value] + real[1:]), _real(real), lfc_nmae_clip=5.0)["A"] == pytest.approx(want, rel=1e-12)
+
+
+@pytest.mark.parametrize("clip", [None, 5.0])
+def test_a_non_finite_prediction_is_filled_before_the_clip(clip):
+    real = [-1.0] * 9 + [-2.0]
+    pred = [float("inf")] + real[1:]
+    assert _score(_pred(pred), _real(real), lfc_nmae_clip=clip)["A"] == pytest.approx(0.1 / 1.1, rel=1e-12)
+
+
+def test_the_clip_keeps_both_ends():
+    real = [-7.0] + [1.0] * 9
+    assert _score(_pred(real), _real(real), lfc_nmae_clip=5.0)["A"] == 0.0
+    assert _score(_pred([0.0] * 10), _real(real), lfc_nmae_clip=5.0)["A"] == 1.0
+
+
+def test_the_clip_moves_no_gate():
+    real = [-7.0] + [1.0] * 9
+    real_df = pl.concat([_real(real), _real(real[:9], target="B")])
+    pred_df = pl.concat([_pred(real), _pred(real[:9], target="B")])
+    for clip in (None, 5.0):
+        assert set(_score(pred_df, real_df, lfc_nmae_clip=clip)) == {"A"}
+    assert _score(_pred([0.0] * 10), _real([1.0] + [0.0] * 9), lfc_nmae_clip=0.01) == {"A": 1.0}
+
+
+@pytest.mark.parametrize("bad", [0.0, 0.005, -1.0, float("nan"), float("inf")])
+def test_a_bad_clip_argument_is_refused(bad):
+    with pytest.raises(ValueError, match="lfc_nmae_clip"):
+        _score(_pred(list(_LFC)), lfc_nmae_clip=bad)
+
+
+def _dispatch_clip(cfg):
+    from cell_eval2.de import prepare_de
+    from cell_eval2.run import dispatch_de_metrics
+
+    real = [-1.0] * 9 + [-2.0]
+    prepared = prepare_de(_pred([-36.0] + real[1:]), _real(real), control=cfg.control,
+                          sort_by=cfg.de.sort_by, p_adj_threshold=cfg.de.p_adj_threshold,
+                          nan_lfc_policy=cfg.de.nan_lfc_policy,
+                          min_abs_log2fc=cfg.de.min_abs_log2fc)
+    return dispatch_de_metrics(["de_wilcoxon_lfc_nmae"], prepared, cfg)
+
+
+def test_the_dispatch_passes_the_effective_clip():
+    from dataclasses import replace
+    from cell_eval2.config import EvalConfig
+
+    cfg = EvalConfig()
+    assert _dispatch_clip(cfg)[0]["value"] == pytest.approx(0.4 / 1.1, rel=1e-12)
+    cfg = replace(cfg, de=replace(cfg.de, lfc_nmae_clip=None))
+    assert _dispatch_clip(cfg)[0]["value"] == pytest.approx(3.5 / 1.1, rel=1e-12)
+
+
+def test_the_dispatch_never_clips_v1():
+    from dataclasses import replace
+    from cell_eval2.config import EvalConfig
+
+    cfg = EvalConfig.v1()
+    for config in (cfg, replace(cfg, de=replace(cfg.de, lfc_nmae_clip=8.0))):
+        assert _dispatch_clip(config)[0]["value"] == pytest.approx(3.5 / 1.1, rel=1e-12)
+
+
+def test_the_dispatch_clips_the_deseq2_relabel_too():
+    from dataclasses import replace
+    from cell_eval2.config import EvalConfig
+
+    cfg = EvalConfig()
+    rows = _dispatch_clip(replace(cfg, de=replace(cfg.de, backend="deseq2")))
+    assert rows == [{"perturbation": "A", "metric": "de_deseq2_lfc_nmae",
+                     "value": pytest.approx(0.4 / 1.1, rel=1e-12)}]

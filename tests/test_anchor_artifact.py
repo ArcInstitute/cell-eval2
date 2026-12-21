@@ -424,3 +424,22 @@ def test_the_CACHE_door_MISSES_on_the_same_malformed_version(synthetic_pair_with
         if calls["n"] != before + 1:
             missed.append((bad, "the recomputed bundle was not written back over the bad entry"))
     assert not missed, missed
+
+
+def test_the_lfc_nmae_clip_moves_only_an_lfc_nmae_anchor(synthetic_pair_with_effect):
+    from dataclasses import replace
+    from cell_eval2.anchor import anchor_semantic_params, semantic_identity
+    from cell_eval2.run import _resolve_config
+
+    _, real = synthetic_pair_with_effect
+    for member in ("de_wilcoxon_lfc_nmae", "de_wilcoxon_overlap"):
+        cfg = _resolve_config(EvalConfig(**{**PROFILE_KW, "device": "cpu",
+                              "metrics": ["expr_mae", member], "de": {"backend": "pdex"}}), {})
+        off = replace(cfg, de=replace(cfg.de, lfc_nmae_clip=None))
+        names = _names(cfg)
+        assert "de.lfc_nmae_clip" not in anchor_semantic_params(off, real, names)
+        if member == "de_wilcoxon_lfc_nmae":
+            assert anchor_semantic_params(cfg, real, names)["de.lfc_nmae_clip"] == 5.0
+            assert semantic_identity(cfg, real, names) != semantic_identity(off, real, names)
+        else:
+            assert semantic_identity(cfg, real, names) == semantic_identity(off, real, names)

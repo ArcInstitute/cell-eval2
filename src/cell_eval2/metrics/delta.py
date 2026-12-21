@@ -27,7 +27,7 @@ import anndata as ad
 import numpy as np
 
 from ..distances import resolve_exclusion_columns
-from ..moments import correction_for, unbiased_sq_dist
+from ..moments import PSEUDOBULK_COMPARATORS, correction_for, unbiased_sq_dist
 from ..prep import pseudobulk
 from ..safety import safe_mae, safe_mse, safe_pearson
 
@@ -488,9 +488,9 @@ def _refuse_adata_under_bulk_lognorm(comparator, who, **sides):
     AnnData form stays fully supported under `lognorm`, where `pseudobulk` IS the comparator.
     """
     missing = [name for name, bulk in sides.items() if bulk is None]
-    if comparator == "bulk_lognorm" and missing:
+    if comparator in PSEUDOBULK_COMPARATORS and missing:
         raise ValueError(
-            f"{who}: comparator='bulk_lognorm' needs precomputed bulks, but {missing} "
+            f"{who}: comparator={comparator!r} needs precomputed bulks, but {missing} "
             "was/were not supplied. Computing them here would use prep.pseudobulk -- a plain "
             "mean of adata.X -- while the correction is a jackknife over log1p(TS * P / S), "
             "so the two sides would be in different spaces and the result would be silently "

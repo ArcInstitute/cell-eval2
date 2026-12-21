@@ -65,6 +65,7 @@ def test_v1_still_resolves_every_moved_metric_to_lognorm():
     from cell_eval2 import norm, run as R
 
     comparator = norm.resolve_comparator(
+        expr_pseudobulk="group_sum",
         version="v1", pred_input_type="counts", real_input_type="counts",
     )
     assert comparator == "lognorm"

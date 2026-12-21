@@ -124,7 +124,7 @@ def _table_for_pair(real):
 
 
 def _cfg(**kwargs):
-    return EvalConfig(metrics=["delta_pearson_degs"], device="cpu", input_type="lognorm",
+    return EvalConfig(expr_pseudobulk="group_sum", metrics=["delta_pearson_degs"], device="cpu", input_type="lognorm",
                       target_sum=None, de=DEParams(backend="pdex"), **kwargs)
 
 

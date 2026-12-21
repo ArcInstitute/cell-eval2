@@ -17,6 +17,7 @@ import polars as pl
 from scipy.sparse import issparse
 
 from .catalog import derived_policy
+from .config import omit_neutral
 from .moments import GroupMoments
 
 CACHE_FORMAT_VERSION = 2
@@ -472,10 +473,13 @@ class CacheStore:
 
 def config_hash(cfg_dict: dict) -> str:
     """Digest of the numerics-affecting config (drops cache dirs, outdir, num_threads,
-    gather_threads, and metrics — metrics enter the result key as the resolved name list)."""
+    gather_threads, and metrics — metrics enter the result key as the resolved name list).
+    Added settings omitted by the neutral rule retain the identity from before they
+    existed (spec 2026-11-26 §3.2–§3.3).
+    """
     skip = {"cache_real", "cache_pred", "cache_strict", "outdir", "num_threads",
             "gather_threads", "metrics"}
-    kept = {k: v for k, v in cfg_dict.items() if k not in skip}
+    kept = omit_neutral({k: v for k, v in cfg_dict.items() if k not in skip})
     return _hash_obj("config", json.dumps(kept, sort_keys=True, default=str))
 
 

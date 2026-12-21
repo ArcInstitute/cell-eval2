@@ -86,8 +86,9 @@ def competition_comparator() -> str:
     from . import norm
     from .config import EvalConfig
 
-    it = EvalConfig.from_preset(COMPETITION_PROFILE).input_type
-    return norm.resolve_comparator(version="v2", pred_input_type=it, real_input_type=it)
+    cfg = EvalConfig.from_preset(COMPETITION_PROFILE)
+    it = cfg.input_type
+    return norm.resolve_comparator(expr_pseudobulk=cfg.expr_pseudobulk, version="v2", pred_input_type=it, real_input_type=it)
 
 
 #: Fields the rule deliberately excludes and `cache.config_hash` does NOT. Normalized to the

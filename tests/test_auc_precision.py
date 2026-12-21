@@ -53,6 +53,57 @@ def test_pr_auc_clip_changes_only_the_opted_in_result_digest():
     assert unchanged == run._result_config_digest(cfg, **kw)
 
 
+def test_roc_auc_overshoot_on_a_perfect_separation_is_stored_as_exactly_one(monkeypatch):
+    """#420: sklearn's trapezoidal `auc` can land above 1 on a perfect separation (Arc Bench
+    measured up to 1.0000000000000004); the metric is defined on [0, 1], as #414 made PR AUC.
+
+    Whether a given table overshoots depends on numpy's pairwise summation (with sklearn 1.9.1
+    and numpy 2.5.5, two positives above 301 negatives in 60 tie groups give
+    1.0000000000000002), so the overshoot is forced: the patched `auc` adds 2 ULP."""
+    import cell_eval2.metrics.de as de_mod
+
+    sk_auc = de_mod.auc
+    monkeypatch.setattr(
+        de_mod, "auc", lambda x, y: np.nextafter(np.nextafter(sk_auc(x, y), 2.0), 2.0))
+    assert de_mod.auc([0.0, 0.0, 1.0], [0.0, 1.0, 1.0]) == 1.0000000000000004
+    k, n = 3, 5
+    genes = [f"g{i}" for i in range(k + n)]
+    real = pl.DataFrame({"target": ["P"] * (k + n), "feature": genes,
+                         "log2_fold_change": [1.0] * (k + n),
+                         "p_adj": [1e-4] * k + [0.9] * n})
+    perfect = real.with_columns(pl.Series("p_adj", [1e-9 * (i + 1) for i in range(k)]
+                                          + [0.5 + 0.01 * i for i in range(n)]))
+    assert de_roc_auc(prepare_de(perfect, real, control="non-targeting"))["P"] == 1.0
+    # Below 1 the clip changes nothing: an imperfect ranking keeps the (patched) value.
+    imperfect = real.with_columns(pl.Series("p_adj", [1e-9, 0.6, 1e-8] + [0.5] * n))
+    labels, scores = [1] * k + [0] * n, [9.0, -np.log10(0.6), 8.0] + [-np.log10(0.5)] * n
+    expected = np.nextafter(np.nextafter(roc_auc_score(labels, scores), 2.0), 2.0)
+    assert expected < 1.0
+    assert de_roc_auc(prepare_de(imperfect, real, control="non-targeting"))["P"] == expected
+
+
+def test_roc_auc_clip_is_scoped_to_roc_auc_metrics():
+    """#420: only ROC AUC selections, in either DE backend family, can serve an unclipped
+    warm result."""
+    assert run._roc_auc_used(["de_wilcoxon_roc_auc"]) is True
+    assert run._roc_auc_used(["de_deseq2_roc_auc"]) is True
+    assert run._roc_auc_used(["expr_mae", "de_wilcoxon_pr_auc"]) is False
+
+
+def test_roc_auc_clip_changes_only_the_opted_in_result_digest():
+    """#420: invalidate unclipped results while preserving every non-ROC-AUC warm key, and
+    independently of #414's PR AUC term."""
+    cfg = EvalConfig.v2()
+    kw = dict(de_backend_used=True, comparator="bulk_lognorm")
+    clipped = run._result_config_digest(cfg, **kw, roc_auc_clip_used=True)
+    unchanged = run._result_config_digest(cfg, **kw, roc_auc_clip_used=False)
+    assert clipped != unchanged
+    assert unchanged == run._result_config_digest(cfg, **kw)
+    pr_only = run._result_config_digest(cfg, **kw, pr_auc_clip_used=True)
+    both = run._result_config_digest(cfg, **kw, pr_auc_clip_used=True, roc_auc_clip_used=True)
+    assert len({unchanged, clipped, pr_only, both}) == 4
+
+
 def _tables(pvalues, labels, target="P", dtype=pl.Float64):
     real = pl.DataFrame(
         {

@@ -103,3 +103,66 @@ def config(profile, de_overrides=None):
     base = EvalConfig.from_preset("vcc2026") if profile == "vcc2026" else EvalConfig(metrics=profile)
     return replace(base, pert_col="target", control=CONTROL, device="cpu", num_threads=4,
                    de=replace(base.de, backend="pdex", **(de_overrides or {})))
+
+
+def context_testset(*, contexts=("A", "B", "C"), n_targets=6, n_genes=40,
+                    cells_per_group=30, seed=0, drop=None, extra_groups=None, pred_seed=None):
+    rng = np.random.default_rng(seed)
+    pred_rng = np.random.default_rng(seed + 1000 if pred_seed is None else pred_seed)
+    genes = [f"g{i}" for i in range(n_genes)]
+    targets = genes[:n_targets]
+    baseline = rng.uniform(2, 8, n_genes)
+    shared = np.zeros((n_targets, n_genes))
+    for t in range(n_targets):
+        cols = rng.choice(n_genes, min(8, n_genes), replace=False)
+        shared[t, cols] = rng.choice([-0.7, 0.7], len(cols))
+    result = {}
+    for c in contexts:
+        generic = rng.normal(0, .15, n_genes)
+        profiles = {"non-targeting": baseline}
+        for t, target in enumerate(targets):
+            interaction = np.zeros(n_genes)
+            cols = rng.choice(n_genes, min(4, n_genes), replace=False)
+            interaction[cols] = rng.choice([-.7, .7], len(cols))
+            profiles[target] = baseline * np.exp(shared[t] + generic + interaction)
+
+        def draw(random, real):
+            blocks, labels = [], []
+            groups = {label: cells_per_group for label in profiles}
+            if real:
+                groups.update(extra_groups or {})
+            for label, count in groups.items():
+                if real and label in (drop or {}).get(c, []):
+                    continue
+                rate = profiles.get(label, baseline)
+                size = random.uniform(.5, 1.5, (count, 1))
+                blocks.append(random.poisson(rate * size).astype(np.float64))
+                labels.extend([label] * count)
+            return ad.AnnData(np.vstack(blocks),
+                              obs=pd.DataFrame({"target": labels}, index=[f"c{i}" for i in range(len(labels))]),
+                              var=pd.DataFrame(index=genes))
+
+        result[c] = (draw(rng, True), draw(pred_rng, False))
+    return result
+
+
+CONTEXT_SCENARIOS = ("context_draws", "context_null")
+
+
+def context_scenario(name: str) -> dict[str, tuple[ad.AnnData, ad.AnnData]]:
+    """Context -> (real, pred), with fresh AnnData objects on every call."""
+    if name not in CONTEXT_SCENARIOS:
+        raise ValueError(f"Unknown context scenario: {name!r}")
+    data = context_testset()
+    if name == "context_null":
+        for context, (real, _) in data.items():
+            control = real[real.obs["target"] == CONTROL].copy()
+            blocks = [control]
+            for target in real.obs["target"].unique():
+                if target == CONTROL:
+                    continue
+                block = control.copy()
+                block.obs["target"] = target
+                blocks.append(block)
+            data[context] = (real, ad.concat(blocks, index_unique="-"))
+    return data

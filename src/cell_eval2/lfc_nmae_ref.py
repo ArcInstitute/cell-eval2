@@ -4,15 +4,18 @@
 the evaluation data rather than of the model: the same submission reads better on deeper
 data. The reference fixes both ends of the scale so scores are comparable across datasets
 and averageable across cell lines -- 0 is ATTAINED BY an all-zero predicted-LFC table (it is
-not the only way to reach it: nmae is |c-1| for a uniform c x real prediction, so c = 2 lands
-there too), 1 is as good as re-running the experiment. Both ends are properties of the
-TARGET, shared by every submission.
+not the only way to reach it: when the clip is off or does not bind, nmae is |a-1| for a
+uniform a x real prediction, so a = 2 lands there too), 1 is as good as re-running the
+experiment. Both ends are properties of the TARGET, shared by every submission.
 ⚠️ The 0 end is exact in log2FC SPACE. Under ``control_source="real"`` a submission that emits
 the control need not produce an all-zero LFC table, so it need not land exactly on 0
 (#286, ``docs/metrics.md`` 4.3).
 
-    nmae_ref_raw(p) = mean_g |lfc_A(g) - lfc_B(g)| / mean_g |lfc_real(g)|
+    nmae_ref_raw(p) = mean_g |clip_c(lfc_A(g)) - clip_c(lfc_B(g))| / mean_g |clip_c(lfc_real(g))|
     nmae_ref_sqrt2(p) = nmae_ref_raw(p) / sqrt(2)
+
+Here c = de.lfc_nmae_clip; clip_c is the identity when off (including vcc2026 and v1).
+Missing or non-finite half LFCs become 0.0 before clipping.
 
 Both are emitted, but as of #276 part B the SCORED quantity is the RAW one:
 `score`'s ``from_reference`` divides by ``nmae_ref_raw``, and no depth correction is
@@ -58,7 +61,7 @@ import polars as pl
 
 from .baseline import _materialize_reference
 from .ceiling import _disjoint_halves
-from .config import EvalConfig
+from .config import EvalConfig, check_lfc_nmae_clip, effective_lfc_nmae_clip
 from .de import (
     TargetResolution,
     exclude_on_target,
@@ -109,12 +112,14 @@ def _nmae_ref_from_tables(
     p_adj_threshold: float,
     min_gate_size: int,
     target_resolution=None,
+    lfc_nmae_clip: float | None = None,
 ) -> pl.DataFrame:
     """The pure arithmetic, over three canonical-schema DE tables. No cells involved.
 
     The gate and the denominator come from ``de_full``; only the numerator's two vectors
     come from the halves. A gene the half's DE did not report is a 0 LFC on that side --
     the same convention ``de_lfc_nmae`` uses for a null predicted LFC.
+    After the fill, clip both halves and the full-real denominator when a clip is set.
 
     ⚠️ ``target_resolution`` carries issue #172's on-target exclusion, and it is not optional in
     spirit. This function builds ``de_lfc_nmae``'s gate a SECOND time rather than calling the
@@ -131,6 +136,7 @@ def _nmae_ref_from_tables(
     nothing" and is for a direct caller testing the arithmetic alone; every production caller
     passes one, and ``compute_lfc_nmae_reference`` builds it.
     """
+    lfc_nmae_clip = check_lfc_nmae_clip(lfc_nmae_clip)
     if min_gate_size < 1:
         raise ValueError(f"min_gate_size must be >= 1, got {min_gate_size!r}")
     # ALL THREE tables, before any filter or join. A duplicate in a HALF multiplies the join
@@ -211,6 +217,10 @@ def _nmae_ref_from_tables(
         pl.when(pl.col("log2_fold_change_b").is_finite())
         .then(pl.col("log2_fold_change_b")).otherwise(0.0).alias("_b"),
     )
+    if lfc_nmae_clip is not None:
+        merged = merged.with_columns(
+            pl.col("_a", "_b", "log2_fold_change").cast(pl.Float64).clip(-lfc_nmae_clip, lfc_nmae_clip)
+        )
     agg = merged.group_by("target").agg(
         num=(pl.col("_a") - pl.col("_b")).abs().mean(),
         den=pl.col("log2_fold_change").abs().mean(),
@@ -474,6 +484,7 @@ def compute_lfc_nmae_reference(
         prepped_full, _prep(_de(half_a)), _prep(_de(half_b)),
         p_adj_threshold=cfg.de.p_adj_threshold, min_gate_size=min_gate_size,
         target_resolution=resolution,
+        lfc_nmae_clip=effective_lfc_nmae_clip(cfg),
     )
     if results.height == 0:
         logger.warning(

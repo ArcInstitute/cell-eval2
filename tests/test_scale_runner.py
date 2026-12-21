@@ -179,11 +179,12 @@ def test_shard_streaming_writer_stamps_the_resolved_comparator(tmp_path):
     """
     _h5, archive = _make_ref(tmp_path)
     parts = tmp_path / "parts"
-    cfg = EvalConfig(metrics=["mae"], input_type="counts", target_sum=1e6)
+    cfg = EvalConfig(expr_pseudobulk="group_sum", metrics=["mae"], input_type="counts", target_sum=1e6)
     scale.score_streaming(archive, archive, config=cfg, partial_out=str(parts))
     meta = json.loads((parts / "all.json").read_text())
     from cell_eval2.norm import resolve_comparator
-    expected = resolve_comparator(version=cfg.version, pred_input_type="counts",
+    expected = resolve_comparator(
+                                  expr_pseudobulk=cfg.expr_pseudobulk, version=cfg.version, pred_input_type="counts",
                                   real_input_type="counts")
     assert expected == "bulk_lognorm", "v2 counts/counts resolves bulk_lognorm since #264"
     assert meta["comparator"] == expected

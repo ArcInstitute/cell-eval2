@@ -3,6 +3,7 @@
 This document defines **every metric** in `cell_eval2`, with its mathematical formula,
 range, and behavior. It complements the usage-oriented [`docs/tutorial.md`](tutorial.md):
 the tutorial shows how to *run* the metrics; this document explains what they *compute*.
+See [Context metrics](context_metrics.md) for the separate family that scores a whole multi-context test set.
 
 > **Math rendering.** Formulas use LaTeX and render natively on GitHub (and most Markdown
 > viewers that support math). If you are reading the raw source, inline math is delimited by
@@ -49,10 +50,9 @@ Most metrics operate on **pseudobulk** profiles — the per-perturbation mean ex
 
 ### 1.2 Normalization
 
-Every per-cell step works in **log-normalized** space, and so did the expression metrics until
-#264 moved them to the group-sum comparator below. (DE is the exception in the other
-direction: its fold changes are computed on the normalized but *non-logged* values — §1.4.) Each cell is library-size normalized
-to a common total $s$ and then $\log(1+\cdot)$ transformed:
+- Expression metrics use the resolved comparator below; v2 defaults to `cell_mean_lognorm`.
+- v1 retains the per-cell log-normalized comparator: normalize each cell to total $s$,
+  then transform by $\log(1+\cdot)$. DE fold changes use non-logged values (§1.4).
 
 ```math
 x_{c,g} \longmapsto \log\!\Big(1 + s\cdot \frac{x_{c,g}}{\sum_{g'} x_{c,g'}}\Big).
@@ -62,7 +62,45 @@ The target sum $s$ is the `target_sum` knob: **v2** uses $s = 10^{6}$ (counts-pe
 **v1** uses $s = \text{median library size}$. DE fold changes are computed on the normalized
 (non-logged) space — see §1.4.
 
-#### The comparator: which space the expression metrics are computed in (v2, issue #264)
+#### The default comparator: `cell_mean_lognorm` (v2)
+
+- `expr_pseudobulk: cell_mean` (default): $b_{p,g}=\log(1+\mathrm{TS}_{cm}\,m_{p,g})$,
+  $m_{p,g}=n_p^{-1}\sum_{c\in\mathcal C_p}f_{c,g}$, $f_{c,g}=y_{c,g}/L_c$.
+- $L_c=\sum_g y_{c,g}$ over the **full submitted panel**. A zero-library cell contributes
+  zeros and stays in $n_p$; an all-zero group has a zero profile.
+- Counts: $y=x$. Lognorm: $y=\operatorname{expm1}(x)$, then divide by that row's total.
+  Counts, lognorm and mixed inputs share one comparator, including inputs normalized over
+  a wider gene panel before subsetting.
+- `cell_mean_target_sum` = **10,000.0** by default; user-definable. The expression delta is
+  $\ln((\mathrm{CPM}_t+10^6/\mathrm{TS}_{cm})/(\mathrm{CPM}_c+10^6/\mathrm{TS}_{cm}))$:
+  pseudocount **100 CPM** at the default, independent of cell depth. DE is unchanged.
+- D38 sweep, aliases L1–L6 means (VAL A/B/C agree in direction); D39 selects 1e4:
+  less jackknife bias, more denominator survival, control anchor nearer 1 than `group_sum`.
+
+| arm | ceiling mseN | ceiling delta_pearson | jk bias | denominator survival | control anchor (cell space) | delta-vs-LFC ρ |
+|---|---:|---:|---:|---:|---:|---:|
+| group_sum 5e4 | 0.036 | 0.269 | 0.0039 | 0.325 | 1.500 | 0.858 |
+| cell_mean 1e4 | 0.072 | 0.285 | 0.0020 | 0.362 | 1.022 | 0.929 |
+| cell_mean 2.5e4 | 0.095 | 0.255 | 0.0023 | 0.312 | 1.029 | 0.961 |
+| cell_mean 5e4 | 0.113 | 0.234 | 0.0031 | 0.277 | 1.035 | 0.980 |
+| cell_mean 1e5 | 0.131 | 0.212 | 0.0046 | 0.242 | 1.043 | 0.992 |
+
+- `expr_pseudobulk: group_sum` retains `bulk_lognorm` for counts/counts, with
+  `bulk_target_sum: 50000.0`; **`vcc2026` keeps this rule**. v1 remains `lognorm`.
+- The recorded settings identify the change; **no metric version bumps**. Default-config
+  digests change: warm caches miss; baselines, real bundles and partition bundles rebuild.
+  Explicit `group_sum` artifacts retain their identities and schemas.
+- **Mean baselines in this space:** `cell_eval2.normalized_group_means(adata, groupby,
+  target_sum=1e4)` returns $\mathrm{TS}_{cm}\,m_{p,g}$ for each group of `adata.obs[groupby]`,
+  from the scoring kernel; on the same cells, `np.log1p` of it is $b_{p,g}$ exactly. Build a
+  mean baseline (e.g. `pert_mean`) from these linear means. To check one, run the function on
+  the baseline's own cells and compare with the target means: a tiled emission (any positive
+  depths) reproduces them up to floating-point rounding (about 1e-5 relative when stored as
+  float32), a resampled one in expectation. A target group with zero-library cells has
+  mass below $\mathrm{TS}_{cm}$, which cells with positive library sizes cannot reproduce.
+  $L_c$ is the total over the genes passed, so run it on the scored panel.
+
+#### Explicit `group_sum`: the group-sum comparator (vcc2026, issue #264)
 
 The per-cell recipe above averages $\log(1+\cdot)$ over cells, so the resulting "pseudobulk"
 is a **dispersion functional**, not a mean: by Jensen's inequality it sits below the log of
@@ -244,20 +282,21 @@ it moves the score.
 Which space a run uses is a **run-level** decision, resolved once by
 `norm.resolve_comparator` and stamped in the run metadata:
 
-| version | inputs | comparator |
-|---|---|---|
-| v2 | counts on **both** sides | `bulk_lognorm` |
-| v2 | any other combination — including counts/lognorm and lognorm/counts | `lognorm` (per-cell, above) |
-| v1 | any | `lognorm` — v1 never moves; it reproduces upstream cell-eval |
+| version | `expr_pseudobulk` | inputs | comparator |
+|---|---|---|---|
+| v2 | `cell_mean` (default) | counts, lognorm or mixed | `cell_mean_lognorm` |
+| v2 | `group_sum` | counts on **both** sides | `bulk_lognorm` |
+| v2 | `group_sum` | any other combination | `lognorm` |
+| v1 | either (inert) | any | `lognorm` — reproduces upstream cell-eval |
 
-Counts are unrecoverable from log-normalized input, so a lognorm side cannot supply
+Under explicit `group_sum`, counts are unrecoverable from log-normalized input, so a lognorm side cannot supply
 $P_{p,g}$; and an asymmetric run (counts real, lognorm pred — a supported path) falls back on
 **both** sides rather than compare two different spaces silently. The fallback is
 self-consistent rather than a patch: `lognorm` is a per-cell mean, and the analytic sampling
 correction of §2.3 is exact for a per-cell mean. ⚠️ Numbers do not carry across the two
 comparators — see §2.3 and §6a.
 
-#### How far apart the two comparators are, on the member that lives in them (#288)
+#### The `group_sum` fallback gap (#288; absent under `cell_mean`)
 
 "Numbers do not carry across" is worth a size. The same *predicted expression*, submitted twice —
 once as counts, once as that submission's own $\log(1+\mathrm{CPM})$ of those counts — is scored by
@@ -280,7 +319,7 @@ are bit-identical across the same swap — the channel is specific to the pseudo
 ⚠️ **Not reachable on the competition path.** Getting the pred side typed `lognorm` against a counts
 reference requires `autodetect_input_type=True`; `configs/vcc2026.yaml` pins `input_type: counts` and
 `autodetect_input_type: false`, and both are inside the frozen rule digest. This is a library
-property, and the reason `resolve_comparator` now logs a **warning** when a v2 run falls back off
+property, and the reason `resolve_comparator` now logs a **warning** when a v2 `group_sum` run falls back off
 `bulk_lognorm` because of an asymmetric declaration, rather than falling back silently.
 
 ### 1.3 Effect (delta)
@@ -561,9 +600,14 @@ pre-#264 `lognorm` one.
 #### What $C_p$ is, and what it costs (issue #264)
 
 $C_p$ follows the comparator, and only the comparator: the metric formulas above, the #247
-cap, the $n<2 \Rightarrow 0$ policy and the derived ratio are identical either way.
+cap, the $n<2 \Rightarrow 0$ policy and the derived ratio are identical for all three comparators.
 
-- Under **`lognorm`** (v1, and any v2 run that is not counts-on-both-sides) the pseudobulk is
+- Under **`cell_mean_lognorm`**, delete one cell's fraction:
+  $m_{-c}=(n_pm_p-f_c)/(n_p-1)$, $v_{cg}=\log(1+\mathrm{TS}_{cm}m_{-c,g})$,
+  $C_p=\max((n_p-1)/n_p\sum_g\sum_c(v_{cg}-\bar v_g)^2,0)$.
+  **$O(\mathrm{nnz})$**: every zero entry of a gene shares one leave-one-out value;
+  only stored entries need deviations. Singleton and all-zero groups have $C_p=0$.
+- Under **`lognorm`** (v1, or explicit v2 `group_sum` with a lognorm side) the pseudobulk is
   a per-cell mean, so its sampling contribution is the analytic
   $C_p = \operatorname{tr}\hat\Sigma_p / n_p$ — one pass, $O(\mathrm{nnz})$, essentially free.
 - Under **`bulk_lognorm`** it is not. $b_p$ is a nonlinear function of the group *sum*, and
@@ -601,8 +645,11 @@ One more unscored diagnostic, real side only (#264, and #260/#261 which asked fo
 
 ```math
 \mathrm{expr\_real\_mass\_ratio}_p = \frac{\sum_g \left(e^{\mu_{p,g}}-1\right)}{\text{mass target}},
-\qquad \text{mass target} = \begin{cases}\texttt{bulk\_target\_sum} & \texttt{bulk\_lognorm}\\ \texttt{target\_sum} & \texttt{lognorm}\end{cases}
+\qquad \text{mass target} = \begin{cases}\texttt{cell\_mean\_target\_sum} & \texttt{cell\_mean\_lognorm}\\ \texttt{bulk\_target\_sum} & \texttt{bulk\_lognorm}\\ \texttt{target\_sum} & \texttt{lognorm}\end{cases}
 ```
+
+- Under `cell_mean_lognorm`, the mass ratio is the fraction of cells with positive library:
+  **1** when every cell is nonzero, **0** for an all-zero group. Zero cells remain in the mean.
 
 It inverts the comparator's own transform and asks how much of the target mass the profile
 actually carries. Under `bulk_lognorm` it is **1.0 by construction** for any group with
@@ -1458,9 +1505,24 @@ the three correlations above. They say whether the ordering is right; this says 
 change is reported as two-fold. Over the real-significant gate $S_p^{\text{real}}$ **less the
 perturbed gene's own row** (#172, §4):
 
+**Clip (`de.lfc_nmae_clip`, default 5; 0.23.0).** For the unchanged gate $G_p$ above,
+$c=\texttt{de.lfc\_nmae\_clip}$ and $\operatorname{clip}_c(x)=\min(\max(x,-c),c)$:
+
 ```math
-\mathrm{lfc\_nmae}_p = \frac{\mathrm{mean}_{g\in S_p^{\text{real}}\setminus\{g_p\}}\big|\widehat{\mathrm{lfc}}_{p,g} - \mathrm{lfc}_{p,g}\big|}{\mathrm{mean}_{g\in S_p^{\text{real}}\setminus\{g_p\}}\big|\mathrm{lfc}_{p,g}\big|}.
+\mathrm{lfc\_nmae}_p = \frac{\mathrm{mean}_{g\in G_p}\big|\operatorname{clip}_c(\widehat{\mathrm{lfc}}_{p,g}) - \operatorname{clip}_c(\mathrm{lfc}_{p,g})\big|}{\mathrm{mean}_{g\in G_p}\big|\operatorname{clip}_c(\mathrm{lfc}_{p,g})\big|}.
 ```
+
+An all-zero predicted group reads $\log_2(\varepsilon/m)\approx-32\ldots-43$, while real gated
+log₂FC stays ≥ −6.9 on VAL A/B/C: 1% such genes cost 1.32–1.67 of the member score unclipped,
+versus 0.16–0.21 clipped. Missing or non-finite predictions become 0.0 **before** clipping.
+A perfect prediction stays 0, an all-zero predicted-LFC table stays exactly 1.0, the gate and
+its size stay unchanged, and per-gene error is at most $2c$. Values beyond ±$c$ saturate:
+real −7 and prediction −36 both become −5, giving error 0; prediction −4 gives error 1.
+A uniform $a\times$ real prediction scores $|a-1|$ when the clip is off or does not bind.
+`null` makes the clip the identity and restores the old arithmetic bit for bit; `vcc2026` pins
+`null`, and v1 never clips. A clip must be a finite non-bool number ≥ 0.01; the floor prevents
+underflow of a nonzero clipped mean. The zero/non-finite denominator check remains after
+aggregation: omissions stay the same whenever the unclipped real mean is finite.
 
 The gate supplies **both** the numerator and the denominator here, so removing that row removes it
 from each — unlike `de_wilcoxon_sig_jaccard`, whose loss is one-sided, the effect is a ratio of two
@@ -2070,12 +2132,38 @@ handed the true average response, with no target-specific information whatsoever
 so anything at or below X is not evidence of target-specific skill. Do not read it as "the
 score a model gets for free".
 
+- With `cell_mean`, the criterion is **mean of emitted cell fractions = target mean fraction**
+  (in expectation for resampling). Equal weight per perturbation; exclude each gene's own
+  target perturbation, then renormalize the resulting profile to unit mass.
+- Exclusion can increase mass: profiles $(0.1,0.9)$ / $(0.9,0.1)$ targeting genes 1 / 2
+  yield $(0.9,0.9)$, renormalized to $(0.5,0.5)$.
+
+| `cell_mean` emission | construction |
+|---|---|
+| dispersed (default; counts only) | Fit one gene-wise scale to the **control pool's** mean fractions, then resample each group independently. Keeps sampling variance for the jackknife. |
+| tile | Emit `target × template row total`; for lognorm, `log1p(target × expm1 row total)`. Zero-depth template rows stay zero. |
+| controls | Template's own control rows, unchanged apart from the existing float32 cast. |
+
+- Dispersed pool excludes zero-library cells and cells with no target-support expression;
+  report both counts. Restrict the target to reachable genes and renormalize; report
+  `profile_mass_unreachable` and the unsupported genes.
+- Fit: $s_g\leftarrow\tilde t_g/\operatorname{mean}_c(y_{cg}/\langle y_c,s\rangle)$.
+  Normalize **every iterate first** to preserve the pool's total counts. Retain the lowest-L1
+  eligible iterate: finite values and positive finite totals after float32 emission.
+- Stop at L1 residual ≤ 1e-6, < 1e-3 relative improvement over 20 iterations, an ineligible
+  iterate, or 1,000 iterations. Nonconvergence warns and reports `fit_iterations`,
+  `fit_l1_residual`, `fit_converged`, `fit_stop`; no eligible iterate raises.
+  Empty pool, zero profile mass and no reachable target mass also raise.
+- `baseline_meta.json` records `profile_space`. `expr_pseudobulk` is a plain setting:
+  integer-count submissions and fractional baselines record the same scoring settings.
+- **Explicit `group_sum` and v1 retain the count/matrix-space construction below.**
+
 For each gene, the profile is the mean per-perturbation pseudobulk over all non-control
 perturbations, **omitting the perturbation that targets that gene** (`--no-exclude-target-gene`
 turns the omission off). Averaged in the reference's own matrix space; equal weight per
 perturbation, not per cell.
 
-By default (`--emit dispersed`), each non-control group resamples the reference's control
+Under `group_sum` or v1 (`--emit dispersed`), each non-control group resamples the reference's control
 cells with replacement and scales each sampled cell gene-wise by
 `profile / control_pseudobulk`. In **counts** space, conditional on that fixed control pool,
 the expected group mean equals the profile exactly on genes with control support before
@@ -2224,11 +2312,16 @@ aggregate table will conclude the flag is ceremony; it is not.
 ## 6b. The data ceiling
 
 §6a supplies a comparator at the trivial end. The **data ceiling** supplies one at the other end:
-an *estimate* of how high a model could score given the sampling noise in the real data itself. It
-is computed from the real data alone — no prediction enters it. It is an empirical
-reproducibility estimate, **not a proved upper bound**: it is measured on one random split, and a
-model that denoises the reference better than a half of it does can in principle score above it.
-Read it as "what this metric can resolve at this depth", not as a hard maximum.
+an *estimate* of how well a full-depth repeat of the experiment would score, given the sampling
+noise in the real data itself. It is computed from the real data alone — no prediction enters it —
+and measured on one random split. Read it as "what this metric can resolve at this depth". Despite
+its name it is **not an upper bound on what a model can score**: a repeat carries its own sampling
+noise on top of the reference's, so a model that tracks the true response more closely than a
+repeat does can score above it (see "A repeat, not a bound" below).
+
+**It is legacy.** Nothing scores against it: Spearman–Brown is out of the scoring design, and the
+1 end of the scored scale is the raw replicate anchor of §6c-bis, which is defined as a repeat of
+the experiment rather than as a ceiling.
 
     cell-eval2 run -ar real.h5ad --ceiling -o ceil/ --profile full
     # -> ceil/ceiling_results.csv (per-perturbation self-split), ceil/ceiling_agg.csv (metric, ceiling)
@@ -2267,6 +2360,34 @@ degenerate context. Non-positive reliability means the split gives **no positive
 repeatability** — the halves agree no better than chance, or disagree systematically — so there is
 no defensible ceiling. It is reported as `NaN`: never a negative "ceiling" below every achievable
 score, and never a raise.
+
+**A repeat, not a bound.** For a correlation, $r'$ estimates how well two independent full-depth
+measurements of the same responses agree, each carrying its own noise. A model that predicted the
+true response exactly would carry none of it. The correction for attenuation bounds the
+correlation of two noisy measures by the geometric mean of their reliabilities; with the
+reference's reliability $r'$ and a noise-free model's reliability 1, that bound is
+
+```math
+r_{\max} = \sqrt{r' \cdot 1} = \sqrt{r'}.
+```
+
+So, for an individual correlation, $r'$ is the noise ceiling for a model's explained variance $R^2$,
+and $\sqrt{r'}$ the ceiling for its correlation (van Bree, Styrnal & Hebart 2026, *PLoS Comput Biol*
+22(12): e1014999, [doi:10.1371/journal.pcbi.1014999](https://doi.org/10.1371/journal.pcbi.1014999)).
+Read against $r'$, the fraction of the ceiling a model's correlation reaches is overstated by a
+factor of $1/\sqrt{r'}$: a corrected reliability of 0.49 is a correlation ceiling of 0.70. Three
+metrics in the list below are correlations: `delta_pearson`, `de_wilcoxon_lfc_spearman` and
+`de_wilcoxon_nsig_spearman` (for the two Spearman metrics the relation is approximate).
+`de_wilcoxon_nsig_spearman` is a single correlation over perturbations, broadcast to every row, so
+the square root of its `ceiling_agg.csv` value is its correlation ceiling. The other two are
+averaged over perturbations *before* the correction, and the square root of that aggregate does not
+determine the mean of the per-perturbation ceilings: with uneven perturbations the two can differ
+widely. To get that mean, map each perturbation's split-half value in `ceiling_results.csv` through
+$\sqrt{2r/(1+r)}$ and average, omitting undefined values and counting a finite $r \le 0$ as 0, as
+van Bree et al. do. That is a post-processing convention of its own: the CLI corrects the aggregate
+mean and reports `NaN` when that mean is non-positive. For the other 15 metrics the corrected value
+is an empirical extrapolation of a repeat's score, and no general formula turns it into a ceiling
+for a model, which can score above it.
 
 **Which metrics get a ceiling.** An explicit, hand-maintained list of 18 reliability metrics
 (`cell_eval2.ceiling.SB_METRICS`), each verified 1:1 against the validated cell-eval
@@ -2350,8 +2471,12 @@ each half necessarily uses its own control cells — computes a DE table on each
 well one half's log₂FCs reproduce the other's:
 
 ```math
-\mathrm{nmae\_ref\_raw}(p) = \frac{\mathrm{mean}_{g\in S_p^{\text{real}}}\big|\mathrm{lfc}_A(g) - \mathrm{lfc}_B(g)\big|}{\mathrm{mean}_{g\in S_p^{\text{real}}}\big|\mathrm{lfc}_{\text{real}}(g)\big|}, \qquad \mathrm{nmae\_ref}(p) = \frac{\mathrm{nmae\_ref\_raw}(p)}{\sqrt{2}}.
+\mathrm{nmae\_ref\_raw}(p) = \frac{\mathrm{mean}_{g\in S_p^{\text{real}}}\big|\operatorname{clip}_c(\mathrm{lfc}_A(g)) - \operatorname{clip}_c(\mathrm{lfc}_B(g))\big|}{\mathrm{mean}_{g\in S_p^{\text{real}}}\big|\operatorname{clip}_c(\mathrm{lfc}_{\text{real}}(g))\big|}, \qquad \mathrm{nmae\_ref}(p) = \frac{\mathrm{nmae\_ref\_raw}(p)}{\sqrt{2}}.
 ```
+
+Here $c=\texttt{de.lfc\_nmae\_clip}$ and $\operatorname{clip}_c(x)=\min(\max(x,-c),c)$.
+The clip is the identity when off (`null`), as under `vcc2026` and v1. Missing or non-finite
+half LFCs become 0.0 before clipping, as in §4.3.
 
 **The gate and the denominator come from the FULL real table**, not from either half — only the
 numerator's two vectors come from the halves. That is why this needs *three* DE tables and is not
@@ -2366,6 +2491,15 @@ carries to $E|\cdot|$ under any common scale family. Those assumptions are appro
 heteroskedastic or heavily zero-inflated genes — which is exactly why **both** values are emitted:
 the correction stays inspectable rather than folded away.
 
+**What the $\sqrt{2}$ targets.** $Y$ is a full-depth *repeat*, which carries its own noise on top of
+the reference's. A prediction of the true response $T$ carries only the reference's:
+$\mathrm{Var}(T-X) = \mathrm{Var}(e_{\text{full}})$, half of a repeat's, so on the same assumptions
+its expected absolute error is about half the absolute difference between the two halves. That
+carries over to `nmae_ref_raw` only roughly: the gate and the denominator both come from the full
+reference, whose noise is exactly this prediction's error, and selection on it can move the ratio
+either way. Neither column is therefore a floor on a model's error (van Bree et al. 2026 make the
+same two-noisy-sides point for correlation ceilings; see §6b).
+
 **Precondition.** Every perturbation must have **at least 2 cells**; the reference raises
 otherwise. `_disjoint_halves` drops a group at $n=1$, and such a target would sit in the full-real
 gate while being absent from both halves — so the reference would omit it while the member had
@@ -2377,6 +2511,8 @@ whose cells survived the split.
 
 Writes `lfc_nmae_ref.csv` (per-perturbation: `perturbation`, `nmae_ref_raw`, `nmae_ref_sqrt2`, `n_gate`)
 and `lfc_nmae_ref_agg.csv` (one `mean` row plus `n_perturbations`).
+The reference applies the same clip to both halves and the full-real denominator; an
+`lfc_nmae_ref_agg.csv` from a run with another setting is not checked, so regenerate it.
 
 **Cost:** three extra DE passes — two when `--de-real` is supplied, which the reference *does*
 consume (`compute_metrics` owns the main run's real DE table internally and does not return it).
@@ -2397,9 +2533,10 @@ the score level for the same metric on the same data.
 
 **Aggregate first, divide once** — the division is over the two *means*, never per perturbation
 (the per-perturbation form is dominated by near-zero denominators). $0$ is *attained by* an
-all-zero predicted LFC table — not uniquely, since a uniform $c\times$ real prediction reads
-$|c-1|$, so $c=2$ lands there too — and $1$ is as good as re-running the experiment; **values above 1 are attainable and are reported, not
-clipped** — beating a noisy replicate is a result. The column is populated only on the
+all-zero predicted LFC table — not uniquely, since when the clip is off or does not bind,
+a uniform $a\times$ real prediction reads $|a-1|$, so $a=2$ lands there too — and $1$ is as good
+as re-running the experiment; **values above 1 are attainable and are reported, not clipped** —
+beating a noisy replicate is a result. The column is populated only on the
 `de_*_lfc_nmae` rows and is **deliberately not enrolled in `avg_score`**, so supplying a reference
 cannot change any existing score. Passing a reference requires `comparison_statistic="mean"` and
 raises otherwise, since the reference frame carries only a mean.
@@ -2515,10 +2652,15 @@ null. A null is a visible break; a plausible no-longer-official number under the
 consumer already reads is not. With a plain `--anchor`, or a **diagnostic** bundle,
 `from_replicate` stays diagnostic and both averages stand.
 
-Two measured facts matter when interpreting the column. First, a perfect submission scores
-well above 1, not 1.0: the anchor is a half-depth split-half estimate, an easier bar than a
-full-depth replicate. It measured approximately 1.4–1.6 on the internal 478–544-construct
-parent panel and approximately 1.59 on the repository's synthetic fixture. Second, the members
+Two measured facts matter when interpreting the column. First, a perfect submission (one that
+reproduces the measured reference exactly, noise included) scores well above 1, not 1.0, for two
+reasons: the anchor is a half-depth split-half estimate, an easier bar than a full-depth
+replicate; and even a full-depth repeat carries its own measurement noise on top of the
+reference's. So 1 is a repeat of the experiment, not a noise ceiling: a model closer to the true
+response than a repeat can score above 1 too, by an amount that depends on the member (van Bree et
+al. 2026 derive it for correlations; see §6b). The perfect submission measured approximately
+1.4–1.6 on the internal 478–544-construct parent panel and approximately 1.59 on the repository's
+synthetic fixture. Second, the members
 are unequally weighted in practice: `de_wilcoxon_sig_jaccard` reaches approximately 3.0 where
 `expr_mse_unbiased_capped_norm` is capped at 1.0.
 

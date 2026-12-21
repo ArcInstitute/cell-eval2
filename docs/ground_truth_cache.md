@@ -290,9 +290,11 @@ field), not `cfg.to_dict()`. 14 resolved `EvalConfig`-derived settings plus 8 in
 results are identical regardless of thread count), `outdir`/`cache_real`/`cache_pred`/
 `cache_strict` (operational, already excluded from `config_hash`), every
 `discrimination.*` field (PDS only), `de.p_adj_threshold`/`de.min_abs_log2fc`/`de.sort_by`/
+`de.lfc_nmae_clip` (metric-time clip; `compute_de` never reads it),
 `de.nan_lfc_policy`/`de.auc_pval_floor*` (applied downstream of the unthresholded table),
-`target_gene_map` (resolved after the table is loaded), `bulk_target_sum` (pseudobulk comparator
-only). Two fields are **folded** into an included key rather than excluded outright:
+`target_gene_map` (resolved after the table is loaded), `bulk_target_sum`, `expr_pseudobulk`
+and `cell_mean_target_sum` (expression pseudobulk only; `compute_de` never reads them).
+Two fields are **folded** into an included key rather than excluded outright:
 `allow_discrete` and `autodetect_input_type` only affect which `input_type` gets resolved, so the
 resolved `input_type` value already captures their effect.
 

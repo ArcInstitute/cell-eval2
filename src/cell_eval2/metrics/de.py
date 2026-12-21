@@ -9,6 +9,7 @@ import numpy as np
 import polars as pl
 from sklearn.metrics import auc, average_precision_score, roc_curve
 
+from ..config import DEFAULT_LFC_NMAE_CLIP, check_lfc_nmae_clip
 from ..de import PreparedDE, exclude_on_target, prepare_de, require_resolution
 
 logger = logging.getLogger(__name__)
@@ -599,9 +600,16 @@ def de_lfc_nmae(
     nan_lfc_policy: str = "mask",
     min_abs_log2fc: float = 0.0,
     min_gate_size: int = 10,
+    lfc_nmae_clip: float | None = DEFAULT_LFC_NMAE_CLIP,
 ) -> dict[str, float]:
     """Per-perturbation normalized MAE of log2 fold changes over real-significant genes
     (issue #208): ``mean|lfc_pred - lfc_real| / mean|lfc_real|``, lower is better.
+
+    Clip both log2FCs to ±``lfc_nmae_clip`` after the null/non-finite fill, bounding
+    pseudocount-driven extremes (None leaves the arithmetic unchanged). A perfect prediction
+    stays 0, an all-zero LFC table stays 1.0, and the gate is unchanged; each gene's error is
+    at most 2c, with saturation beyond ±c. See the 2026-12-20 lfc-nmae-clip design §4.1.
+    A uniform ``a * real`` prediction scores ``|a - 1|`` when the clip is off or does not bind.
 
     At ``lfc_pred = 0`` the numerator IS the denominator, so a prediction whose LOG2FC is
     exactly zero scores exactly 1.0 on every dataset. That is what fixes one end of the
@@ -707,6 +715,7 @@ def de_lfc_nmae(
     ``nmae`` is unbounded above, so there is no finite worst value to fill an omitted
     perturbation with, and a constant would be an invented number.
     """
+    lfc_nmae_clip = check_lfc_nmae_clip(lfc_nmae_clip)
     if min_gate_size < 1:
         raise ValueError(f"min_gate_size must be >= 1, got {min_gate_size!r}")
     prepared = _ensure_prepared(prepared, de_pred, de_real, control=control,
@@ -766,6 +775,14 @@ def de_lfc_nmae(
         .otherwise(0.0)
         .alias("log2_fold_change_pred")
     )
+    if lfc_nmae_clip is not None:
+        merged = merged.with_columns(
+            pl.col("log2_fold_change_pred", "log2_fold_change").cast(pl.Float64).clip(-lfc_nmae_clip, lfc_nmae_clip)
+        )
+    # #415: each mean below adds its terms in the order the rows reach the group_by, so the
+    # same tables in another row order round differently in the last bits. (target, feature)
+    # is unique inside the gate (checked above), so this order is total.
+    merged = merged.sort("target", "feature")
     agg = merged.group_by("target").agg(
         num=(pl.col("log2_fold_change_pred") - pl.col("log2_fold_change")).abs().mean(),
         den=pl.col("log2_fold_change").abs().mean(),
@@ -883,8 +900,10 @@ def _de_auc(prepared: PreparedDE, method: str, *,
             ap = float(average_precision_score(labels, scores))
             out[pert] = min(max(ap, 0.0), 1.0)
         else:
+            # #420: the trapezoidal sum can land above 1 on a perfect separation (Arc Bench:
+            # up to 1.0000000000000004), so bound it as #414 bounds PR AUC.
             fpr, tpr, _ = roc_curve(labels, scores)
-            out[pert] = float(auc(fpr, tpr))
+            out[pert] = min(max(float(auc(fpr, tpr)), 0.0), 1.0)
     return out
 
 

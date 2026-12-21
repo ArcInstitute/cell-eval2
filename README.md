@@ -5,6 +5,7 @@ streamlined reimplementation of [`cell-eval`](https://github.com/ArcInstitute/ce
 
 - **[Tutorial](docs/tutorial.md)** — a runnable tour: metric selection, caching, CPU/GPU, streaming.
 - **[Metrics reference](docs/metrics.md)** — the definition of every metric in the catalog.
+- **[Context metrics](docs/context_metrics.md)** — target × context interaction across a whole test set.
 - **[DE tables](docs/de_tables.md)** — what "unthresholded" means, the DE columns and row order,
   and the `score_cellstream(write_de=True)` output contract.
 - **[Ground-truth DE cache](docs/ground_truth_cache.md)** — the content-addressed, immutable cache
@@ -94,7 +95,7 @@ cell-eval2 run -ap pred.h5ad -ar real.h5ad --preset vcc2026 --pert-col target_ge
 ```
 
 `--preset` (`vcc2026`, `v1`, `v2`, `cell-eval-0.7.6`) and `--config` set the config *base*;
-explicit flags and `--set KEY.PATH=VALUE` override it.
+explicit flags and `--set KEY.PATH=VALUE` override it. Exponent spellings (`--set cell_mean_target_sum=1e4`) are numbers; quote text inside YAML, e.g. `--set 'control="1e4"'`.
 
 ## Metrics
 

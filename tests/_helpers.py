@@ -66,6 +66,7 @@ def resolved_comparator(cfg, *, pred_input_type=None, real_input_type=None) -> s
     from cell_eval2.norm import resolve_comparator
 
     return resolve_comparator(
+        expr_pseudobulk=cfg.expr_pseudobulk,
         version=cfg.version,
         pred_input_type=pred_input_type or cfg.input_type,
         real_input_type=real_input_type or cfg.input_type,

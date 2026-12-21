@@ -15,7 +15,7 @@ def test_in_memory_facts_and_an_unchanged_frame():
     assert_frame_equal(df, run.compute_metrics(pred, real, config=cfg), check_row_order=False)
     assert facts.scoring_path == "in_memory" and facts.labels == tuple(PERTS)
     assert (facts.input_type_real, facts.input_type_pred) == ("counts", "counts")
-    assert facts.comparator == "bulk_lognorm"
+    assert facts.comparator == "cell_mean_lognorm"
     assert (facts.device, facts.de_backend, facts.de_backend_used) == ("cpu", "pdex", True)
     assert facts.config.target_sum == 1e6 and facts.config.pert_col == "target"
 

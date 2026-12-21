@@ -87,7 +87,7 @@ def _counts_pair(seed_real=0, seed_pred=1, ctrl_scale=1.0):
 
 def _cfg_median(**kw):
     v2 = EvalConfig.v2()
-    base = replace(v2, target_sum=None, metrics=["expr_mae"], validate_input=False,
+    base = replace(v2, expr_pseudobulk="group_sum", target_sum=None, metrics=["expr_mae"], validate_input=False,
                    device="cpu", de=replace(v2.de, backend="gpudge"))
     return replace(base, **kw) if kw else base
 

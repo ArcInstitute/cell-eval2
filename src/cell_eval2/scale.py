@@ -95,6 +95,7 @@ def score_streaming(pred, real, *, config, subset=None, fraction=None, index=Non
         "real": _shard_effective_input_type(real, cfg, side="real"),
     }
     comparator = _norm.resolve_comparator(
+        expr_pseudobulk=cfg.expr_pseudobulk,
         version=cfg.version,
         pred_input_type=effective_types["pred"],
         real_input_type=effective_types["real"],
@@ -128,7 +129,7 @@ def score_streaming(pred, real, *, config, subset=None, fraction=None, index=Non
         n for n in names
         if CATALOG[n].kind == "anndata"
         and effective_normalization(CATALOG[n], comparator)
-        in {"bulk_lognorm", "lognorm", "normalized"}
+        in {"bulk_lognorm", "cell_mean_lognorm", "lognorm", "normalized"}
     ]
     unsafe_de_names = [n for n in names if CATALOG[n].kind == "de"]
     non_counts = {s: t for s, t in effective_types.items() if t != "counts"}
@@ -329,6 +330,7 @@ def score_streaming(pred, real, *, config, subset=None, fraction=None, index=Non
                 target_sum=cfg.target_sum, noise=noise, device=cfg.device,
                 with_median_umi=True, with_moments=True,
                 bulk_target_sum=cfg.bulk_target_sum,
+                cell_mean_target_sum=cfg.cell_mean_target_sum,
             )
             pred_bulks.update(built)
             pred_moments.update(built_moments)
@@ -338,6 +340,7 @@ def score_streaming(pred, real, *, config, subset=None, fraction=None, index=Non
                 target_sum=cfg.target_sum, noise=noise, device=cfg.device,
                 with_median_umi=not moment_norms, with_moments=False,
                 bulk_target_sum=cfg.bulk_target_sum,
+                cell_mean_target_sum=cfg.cell_mean_target_sum,
             )
             if moment_norms:
                 pred_bulks.update(built)
@@ -489,13 +492,17 @@ def _real_reference(real, *, cfg, norms, real_fp, with_moments=False):
         "bulk_target_sum": cfg.bulk_target_sum,
         "device": resolve_device(cfg.device),
     }
+    def params_for(n):
+        return ({**params, "cell_mean_target_sum": cfg.cell_mean_target_sum}
+                if n == "cell_mean_lognorm" else params)
+
     out, missing = {}, []
     moments = {} if with_moments else None
     key_prefix = "stream_pseudobulk_moments_" if with_moments else "stream_pseudobulk_"
     kind = "npz_moments" if with_moments else "npz"
     for n in norms:
         if store is not None:
-            hit = store.get(f"{key_prefix}{n}", fingerprint=real_fp, params=params, kind=kind)
+            hit = store.get(f"{key_prefix}{n}", fingerprint=real_fp, params=params_for(n), kind=kind)
             if hit is not MISS:
                 if with_moments:
                     out[n], moments[n] = hit
@@ -508,6 +515,7 @@ def _real_reference(real, *, cfg, norms, real_fp, with_moments=False):
             real, pert_col=cfg.pert_col, norms=missing, target_sum=cfg.target_sum,
             device=cfg.device, with_moments=with_moments,
             bulk_target_sum=cfg.bulk_target_sum,
+            cell_mean_target_sum=cfg.cell_mean_target_sum,
         )  # single pass for all missing
         computed, computed_moments = computed if with_moments else (computed, None)
         for n in missing:
@@ -516,7 +524,7 @@ def _real_reference(real, *, cfg, norms, real_fp, with_moments=False):
                 moments[n] = computed_moments[n]
             if store is not None:
                 value = (computed[n], computed_moments[n]) if with_moments else computed[n]
-                store.put(f"{key_prefix}{n}", value, fingerprint=real_fp, params=params,
+                store.put(f"{key_prefix}{n}", value, fingerprint=real_fp, params=params_for(n),
                           kind=kind)
     return (out, moments) if with_moments else out
 
@@ -553,6 +561,7 @@ def score_streaming_cell(pred, real, *, config, subset=None, fraction=None, inde
         )
     names, _missing = resolve_metrics(cfg.metrics, version=cfg.version)
     comparator = _norm.resolve_comparator(
+        expr_pseudobulk=cfg.expr_pseudobulk,
         version=cfg.version, pred_input_type="counts", real_input_type="counts",
     )
     _reject_cell_metrics(names, driver="score_streaming_cell (cell-stream)")
@@ -643,6 +652,7 @@ def score_streaming_cell(pred, real, *, config, subset=None, fraction=None, inde
                     target_sum=cfg.target_sum, device=cfg.device,
                     gather_threads=cfg.gather_threads, with_moments=True,
                     bulk_target_sum=cfg.bulk_target_sum,
+                    cell_mean_target_sum=cfg.cell_mean_target_sum,
                 )
                 real_bulks.update(built)
                 real_moments.update(built_moments)
@@ -652,6 +662,7 @@ def score_streaming_cell(pred, real, *, config, subset=None, fraction=None, inde
                     target_sum=cfg.target_sum, device=cfg.device,
                     gather_threads=cfg.gather_threads, with_moments=False,
                     bulk_target_sum=cfg.bulk_target_sum,
+                    cell_mean_target_sum=cfg.cell_mean_target_sum,
                 ))
 
             pred_bulks = {}
@@ -662,6 +673,7 @@ def score_streaming_cell(pred, real, *, config, subset=None, fraction=None, inde
                     target_sum=cfg.target_sum, noise=noise, device=cfg.device,
                     with_median_umi=True, gather_threads=cfg.gather_threads,
                     with_moments=True, bulk_target_sum=cfg.bulk_target_sum,
+                    cell_mean_target_sum=cfg.cell_mean_target_sum,
                 )
                 pred_bulks.update(built)
                 pred_moments.update(built_moments)
@@ -671,6 +683,7 @@ def score_streaming_cell(pred, real, *, config, subset=None, fraction=None, inde
                     target_sum=cfg.target_sum, noise=noise, device=cfg.device,
                     with_median_umi=not moment_norms, gather_threads=cfg.gather_threads,
                     with_moments=False, bulk_target_sum=cfg.bulk_target_sum,
+                    cell_mean_target_sum=cfg.cell_mean_target_sum,
                 )
                 if moment_norms:
                     pred_bulks.update(built)

@@ -30,6 +30,8 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.sparse import csr_matrix, issparse
 
+from .gpu.ordered import ordered_add_at
+
 #: The shipped `bulk_target_sum` (#268). ONE definition: `EvalConfig.bulk_target_sum` and every
 #: low-level bulk entry point that takes the argument read it from here, so a future move
 #: cannot leave some signatures on the old value -- which is exactly what #268's review found
@@ -41,6 +43,8 @@ from scipy.sparse import csr_matrix, issparse
 #: the bias sweep is the reason the value is 5e4 and not something else. `moments` imports
 #: nothing from the package, so anything may import this without a cycle.
 DEFAULT_BULK_TARGET_SUM: float = 50_000.0
+# D39 (Alex 2026-11-27): the D38 sweep's 1e4 row (CP10K).
+DEFAULT_CELL_MEAN_TARGET_SUM: float = 10_000.0
 
 
 @dataclass(frozen=True)
@@ -341,6 +345,117 @@ def jackknife_per_gene(X, group_codes, n_groups: int, bulk_target_sum: float, *,
         # order, same clamp. Do not rewrite either without rewriting both.
         scalar[p] = max(((n - 1) / n) * float(dev.sum()), 0.0)
     return out, scalar
+
+
+# Cell-mean pseudobulk (§4.1): log1p(TS * mean_c(y_c / L_c)).
+# Every zero entry of a gene shares log1p(a*S_g) in the leave-one-out bulk,
+# so only stored values need deviations: O(nnz), with O(G) resident group reductions.
+# sumsq is a fraction-space diagnostic; no correction reads it.
+PSEUDOBULK_COMPARATORS: tuple[str, ...] = ("bulk_lognorm", "cell_mean_lognorm")
+
+
+def cell_fractions(X, *, input_type="counts") -> csr_matrix:
+    """Canonical fp64 fractions on our own copy; zero-library cells remain zero."""
+    if input_type not in ("counts", "lognorm"):
+        raise ValueError(f"unknown input_type: {input_type!r}")
+    F = csr_matrix(X, dtype=np.float64, copy=True)
+    F.sum_duplicates()
+    if input_type == "lognorm":
+        np.expm1(F.data, out=F.data)
+    libs = np.asarray(F.sum(axis=1)).ravel()
+    rows = np.repeat(np.arange(F.shape[0]), np.diff(F.indptr))
+    np.divide(F.data, libs[rows], out=F.data, where=libs[rows] > 0)
+    return F
+
+
+def _fraction_groups(X, group_codes, n_groups):
+    # Dense input stays dense: each sliced group is converted by `cell_fractions`, never the whole
+    # matrix (a fully nonzero 50,000 x 20,000 float32 panel would need ~8 GB of CSR copy; Copilot, #439).
+    X = X.tocsr() if issparse(X) else X
+    codes = np.asarray(group_codes, dtype=np.intp)
+    if codes.shape != (X.shape[0],) or np.any((codes < -1) | (codes >= n_groups)):
+        raise ValueError("group_codes must name one group in [-1, n_groups) per row")
+    order = np.argsort(codes, kind="stable")
+    bounds = np.searchsorted(codes[order], np.arange(n_groups + 1))
+    for p in range(n_groups):
+        yield p, X[order[bounds[p]:bounds[p + 1]]]
+
+
+def group_fraction_sums(X, group_codes, n_groups, *, input_type="counts"):
+    sums = np.zeros((n_groups, X.shape[1]), dtype=np.float64)
+    counts = np.zeros(n_groups, dtype=np.float64)
+    sumsq = np.zeros(n_groups, dtype=np.float64)
+    for p, block in _fraction_groups(X, group_codes, n_groups):
+        F = cell_fractions(block, input_type=input_type)
+        sums[p] = np.bincount(F.indices, weights=F.data, minlength=X.shape[1])
+        counts[p] = F.shape[0]
+        sumsq[p] = np.dot(F.data, F.data)
+    return sums, counts, sumsq
+
+
+def cell_mean_means(frac_sums, counts, target_sum, *, xp=np):
+    if not np.isfinite(target_sum) or target_sum <= 0:
+        raise ValueError("target_sum must be positive and finite")
+    n = xp.asarray(counts)
+    return xp.where((n > 0)[:, None],
+                    xp.log1p(target_sum * frac_sums / xp.where(n > 0, n, 1)[:, None]), 0.0)
+
+
+def _cell_mean_loo_dev(S, f, a, *, xp=np):
+    """Deviation from the common zero-entry LOO value; one shared edge policy."""
+    return xp.log1p(a * xp.maximum(S - f, 0)) - xp.log1p(a * S)
+
+
+def cell_mean_jackknife(X, group_codes, n_groups, frac_sums, counts, target_sum, *,
+                        input_type="counts", per_gene=False):
+    scalar = np.zeros(n_groups, dtype=np.float64)
+    q = np.zeros_like(frac_sums, dtype=np.float64) if per_gene else None
+    for p, block in _fraction_groups(X, group_codes, n_groups):
+        n = counts[p]
+        if n < 2:
+            continue
+        F = cell_fractions(block, input_type=input_type)
+        d = _cell_mean_loo_dev(frac_sums[p, F.indices], F.data, target_sum / (n - 1))
+        s1 = np.bincount(F.indices, weights=d, minlength=X.shape[1])
+        s2 = np.bincount(F.indices, weights=d * d, minlength=X.shape[1])
+        dev = s2 - s1 ** 2 / n
+        scalar[p] = max(((n - 1) / n) * float(dev.sum()), 0.0)
+        if per_gene:
+            q[p] = ((n - 1) / n) * dev
+    return (scalar, q) if per_gene else scalar
+
+
+def cell_mean_jackknife_update(s1, s2, F_block, codes, frac_sums, counts, target_sum, *, xp=np):
+    codes = xp.asarray(codes)
+    rows = xp.repeat(xp.arange(F_block.shape[0]), xp.diff(F_block.indptr))
+    groups = codes[rows]
+    n = counts[groups]
+    valid = n >= 2
+    cols = F_block.indices[valid]
+    groups = groups[valid]
+    d = _cell_mean_loo_dev(frac_sums[groups, cols], F_block.data[valid],
+                           target_sum / (n[valid] - 1), xp=xp)
+    # np.add.at's order on either backend (D41 a): cupy's atomic add.at let s1/s2 vary from run
+    # to run and with the block split.
+    ordered_add_at((groups, cols), (s1, d), (s2, d * d))
+    return F_block.shape[0]
+
+
+def cell_mean_jackknife_finalize(s1, s2, counts, *, per_gene=False, xp=np):
+    n = xp.asarray(counts)
+    safe = xp.where(n >= 2, n, 1)
+    dev = s2 - s1 ** 2 / safe[:, None]
+    factor = xp.where(n >= 2, (n - 1) / safe, 0)
+    scalar = xp.maximum(factor * dev.sum(axis=1), 0.0)
+    return (scalar, factor[:, None] * dev) if per_gene else scalar
+
+
+def cell_mean_moments(X, group_codes, n_groups, *, target_sum, input_type="counts"):
+    sums, counts, _ = group_fraction_sums(X, group_codes, n_groups, input_type=input_type)
+    means = cell_mean_means(sums, counts, target_sum)
+    _, q = cell_mean_jackknife(X, group_codes, n_groups, sums, counts, target_sum,
+                               input_type=input_type, per_gene=True)
+    return means, q
 
 
 def signal_fraction_mask(means: np.ndarray, jk_gene: np.ndarray, control_row: int,
@@ -667,9 +782,9 @@ def correction_for(moments: GroupMoments, perts, means: np.ndarray, *,
     group-sum statistic; and a ``lognorm`` run over jk-bearing moments is reading an artifact
     built in the wrong space. Neither is a number worth producing.
     """
-    if comparator not in ("lognorm", "bulk_lognorm"):
+    if comparator not in ("lognorm", *PSEUDOBULK_COMPARATORS):
         raise ValueError(
-            f"comparator must be 'lognorm' or 'bulk_lognorm', got {comparator!r}")
+            f"unknown comparator {comparator!r}")
     if comparator == "lognorm":
         if moments.jk is not None:
             raise ValueError(
@@ -680,7 +795,7 @@ def correction_for(moments: GroupMoments, perts, means: np.ndarray, *,
         return trace_over_n_for(moments, perts, means)
     if moments.jk is None:
         raise ValueError(
-            "comparator is 'bulk_lognorm' but these GroupMoments carry no jackknife (jk is "
+            f"comparator is {comparator!r} but these GroupMoments carry no jackknife (jk is "
             "None). The driver that produced them did not run the second pass; it must, or "
             "the metric must not be requested on it. This never falls back to tr Sigma/n."
         )
@@ -706,9 +821,9 @@ def correction_per_gene_for(moments: GroupMoments, perts, *, comparator: str,
     against a subset distance is not a degraded answer, it is a wrong one -- the numerator would
     subtract a correction earned on 18,533 genes from a distance measured on a few hundred.
     """
-    if comparator != "bulk_lognorm":
+    if comparator not in PSEUDOBULK_COMPARATORS:
         raise ValueError(
-            f"{who}: per-gene jackknife terms exist only on the bulk_lognorm (group-sum) path; "
+            f"{who}: per-gene jackknife terms exist only on the pseudobulk (jackknife) comparators {PSEUDOBULK_COMPARATORS}; "
             f"this run's comparator is {comparator!r}."
         )
     if moments is None or moments.jk_gene is None:

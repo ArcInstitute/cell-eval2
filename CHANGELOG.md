@@ -4,6 +4,82 @@ All notable changes to cell_eval2. Releases before 0.0.4 (`v0.0.2`, `v0.0.3`) pr
 
 ## [Unreleased]
 
+## [0.23.0] — 2026-12-20
+
+### Added
+
+- **Context evaluation document:** one-threshold calls to `cell-eval2 context` and
+  `score_context(outdir=...)` write `evaluation_results.json`, also returned as
+  `ContextResult.document`. The public `CONTEXT_CATALOG`, ledger identities and release
+  drift coverage include the nine context metrics. `METRICS_VERSION` is 3, also recorded
+  in `run_meta.json`.
+- **Context metric family:** `score_context` and `cell-eval2 context` score whole multi-context test sets with interaction slope/rho/amp, high-SNR variants, discordant-direction accuracy, reference metrics, exact floors, split-half replicates, breakdowns and input provenance. Profiles are the v2 `cell_mean` pseudobulk from the shared kernel, at `ContextParams.cell_mean_target_sum` (default 1e4, the v2 default).
+- **`normalized_group_means(adata, groupby, *, target_sum=1e4, input_type="counts")`:**
+  per-group means of normalized cells (each cell divided by its library size, averaged, times
+  `target_sum`), a float64 DataFrame from the scoring kernel; `np.log1p` of it is the v2
+  `cell_mean` pseudobulk. For building mean baselines (`pert_mean`, few-shot `context_mean`)
+  in the metrics' space, and for checking one: run on the baseline's own cells, it returns
+  their normalized means, which match the target means up to rounding for a tiled emission
+  and in expectation for a resampled one.
+
+### Changed
+
+- **`de_*_lfc_nmae` and its replicate reference clip each log2FC to ±`de.lfc_nmae_clip`
+  (default 5)** after filling missing/non-finite predictions; `null` restores the old rule.
+  `vcc2026` and v1 are unchanged: frozen digests and bundles do not move. Default-config
+  digests and `suite.settings` change, and Arc Bench sees the new key; no metric version bump.
+  Configurations that do not set it (`--profile vcc2026` on the v2 defaults, config YAML
+  written before 0.23.0) get the clip; `--settings-from` on an older `evaluation_results.json`
+  gets `null`. An `lfc_nmae_ref_agg.csv` written under another setting is not checked:
+  regenerate it.
+- **Settings added from now on stay out of `suite.settings` and the identity digests wherever
+  they cannot change a value** — at their neutral value, or where their own predicate says
+  they are inert. The first two are `expr_pseudobulk` (neutral `group_sum`) and
+  `cell_mean_target_sum` (inert unless v2 + `cell_mean`); the third is `de.lfc_nmae_clip`
+  (neutral `null`). The internal drift check now scores the head with the base's settings:
+  values are compared at equal settings, and a changed default shows in `suite.settings`
+  rather than as drift.
+- **`cell_mean` is the default for v2 expression metrics**, with user-definable
+  `cell_mean_target_sum = 1e4`; DE, `vcc2026` (`group_sum`) and v1 are unchanged. Cell-space
+  baselines fit the control pool before resampling; tile preserves template depth. No metric
+  version bumps: the recorded settings are the marker. Default-config digests change, so warm
+  caches miss and baselines, real bundles and partition bundles rebuild. Config YAML and
+  `--set` accept exponent floats (`1e4`); both target sums are stored as floats (a target sum
+  spelled as an integer takes the float spelling's identity). On the GPU the `cell_mean` sums
+  are added in a fixed order, so a run repeats bit for bit and a partial equals the whole.
+  Configurations that do not set `expr_pseudobulk` (`--profile vcc2026` on the v2 defaults,
+  config YAML written before 0.23.0) now get `cell_mean`; `--preset vcc2026` keeps
+  `group_sum`. One-sided callers (`precompute_cache`, `build_reference`,
+  `build_reference_streaming`, partition `score_piece`) that pass `comparator="bulk_lognorm"`
+  need `expr_pseudobulk="group_sum"` in their config.
+- **`norm.resolve_comparator` takes `expr_pseudobulk`, default `cell_mean`** (the `EvalConfig`
+  default). A caller written for 0.22.0, which passes only the version and the input types, keeps
+  working and gets the default v2 config's comparator, `cell_mean_lognorm`; a caller whose config
+  sets another value must pass it (the `vcc2026` preset sets `group_sum`).
+- **`roc_auc` is clipped to [0, 1] (#420), as `pr_auc` is (#414).** This removes
+  floating-point overshoot on a perfect separation (up to about 4.4e-16); it is not a `vcc2026`
+  member. Runs that select it miss the warm result cache once, and `aggregate_partials` refuses a
+  partial that declares an older semantics payload (partial semantics schema 8).
+- **`de_lfc_nmae` no longer depends on the row order of the DE tables (#415).** Its
+  per-perturbation means add their terms in (target, feature) order, so runs on the same tables
+  agree bit for bit at the same polars thread count; against earlier releases a value can move by
+  a few ULP.
+
+### Fixed
+
+- **The docs no longer present `run --ceiling` as how high any model could score**
+  (`docs/tutorial.md` §2c, `docs/metrics.md` §6b). Its value estimates how well a full-depth
+  repeat of the experiment would score, and a model can score above it. For the three
+  correlation metrics (`delta_pearson`, `de_wilcoxon_lfc_spearman`, `de_wilcoxon_nsig_spearman`)
+  the corrected reliability is the noise ceiling for explained variance (R²), and its square
+  root the ceiling for a correlation, taken per perturbation before averaging (van Bree, Styrnal &
+  Hebart 2026, *PLoS Comput Biol* 22(12): e1014999; approximate for the two Spearman metrics).
+  Both sections now say `--ceiling` is legacy: nothing scores against it. Documentation only.
+- **The docs give both reasons a submission can score above 1 on the replicate scale.** They gave
+  only the replicate's half depth; even a full-depth repeat carries its own measurement noise on
+  top of the reference's, which a prediction of the true response does not (`docs/metrics.md`
+  §6c and §6c-bis; `docs/vcc2026_metrics/vcc2026-metrics.md`, PDF rebuilt). Documentation only.
+
 ## [0.22.0] — 2026-11-06
 
 ### Added

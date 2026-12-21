@@ -1,4 +1,4 @@
-"""The competition preset is v2 plus EXACTLY two declared deltas.
+"""The competition preset is v2 plus EXACTLY the declared deltas.
 
 `tests/test_preset_yaml_matches_conventions.py` covers the version presets by parametrizing
 over `_VERSION_CONVENTIONS`, so it cannot see this one. The trap it was written for applies
@@ -12,7 +12,8 @@ import pytest
 from cell_eval2.config import EvalConfig
 from cell_eval2.score import expect_from_run_meta
 
-_DELTAS = {"metrics": ("vcc2026", "full"), "cache_strict": (True, False)}
+_DELTAS = {"metrics": ("vcc2026", "full"), "cache_strict": (True, False),
+           "expr_pseudobulk": ("group_sum", "cell_mean"), "de.lfc_nmae_clip": (None, 5.0)}
 
 
 def _flatten(cfg):
@@ -40,9 +41,9 @@ def test_vcc2026_is_v2_plus_exactly_the_declared_deltas():
     v2 = _flatten(EvalConfig.for_version("v2"))
     differing = {k: (comp[k], v2[k]) for k in comp if comp[k] != v2[k]}
     assert differing == _DELTAS, (
-        f"the competition preset drifted from v2: {differing}. Every field but `metrics` and "
+        f"the competition preset drifted from v2: {differing}. Every field but `metrics`, `expr_pseudobulk` and "
         "`cache_strict` must match v2 exactly -- the competition scores v2's conventions, and "
-        "THIS assertion is what freezes the two declared deltas -- it is a config-vs-config "
+        "THIS assertion is what freezes the declared deltas -- it is a config-vs-config "
         "comparison, so nothing else catches v2 drifting while the competition preset stays put. "
         "(Artifact compatibility is a separate guarantee, carried by `config_digest` peer-to-peer "
         "and by `rule_digest`. It was the `cell_eval2_version` peer until #381, which is now "

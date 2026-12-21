@@ -6,7 +6,7 @@ def test_the_result_cache_digest_separates_the_two_comparators():
     from cell_eval2.config import EvalConfig
     from cell_eval2.run import _result_config_digest
 
-    cfg = EvalConfig()
+    cfg = EvalConfig(expr_pseudobulk="group_sum")
     assert _result_config_digest(
         cfg, de_backend_used=False, comparator="bulk_lognorm",
     ) != _result_config_digest(
@@ -19,9 +19,9 @@ def test_the_baseline_digest_separates_them_too():
     from cell_eval2.config import EvalConfig
 
     assert config_digest(
-        EvalConfig(), comparator="bulk_lognorm",
+        EvalConfig(expr_pseudobulk="group_sum"), comparator="bulk_lognorm",
     ) != config_digest(
-        EvalConfig(), comparator="lognorm",
+        EvalConfig(expr_pseudobulk="group_sum"), comparator="lognorm",
     )
 
 
@@ -107,6 +107,7 @@ def test_pairing_agrees_when_the_comparators_match(tmp_path):
 ])
 def test_resolve_comparator_truth_table(version, pred, real, expected):
     assert norm.resolve_comparator(
+        expr_pseudobulk="group_sum",
         version=version, pred_input_type=pred, real_input_type=real) == expected
 
 
@@ -118,7 +119,7 @@ def test_resolve_comparator_rejects_an_unknown_input_type(bad_side):
     kwargs = {"pred_input_type": "counts", "real_input_type": "counts"}
     kwargs[f"{bad_side}_input_type"] = "normalized"
     with pytest.raises(ValueError, match=f"{bad_side}_input_type"):
-        norm.resolve_comparator(version="v2", **kwargs)
+        norm.resolve_comparator(expr_pseudobulk="group_sum", version="v2", **kwargs)
 
 
 def test_to_normalization_refuses_bulk_lognorm():
@@ -154,6 +155,7 @@ def test_a_de_metric_resolves_to_no_key():
 
 def test_a_v2_counts_run_actually_resolves_to_bulk_lognorm():
     assert norm.resolve_comparator(
+        expr_pseudobulk="group_sum",
         version="v2", pred_input_type="counts", real_input_type="counts",
     ) == "bulk_lognorm"
 
@@ -184,7 +186,7 @@ def test_compute_metrics_resolves_from_both_effective_sides(
     monkeypatch.setattr(run, "dispatch_anndata_metrics", capture)
     run.compute_metrics(
         pred, real,
-        config=EvalConfig(
+        config=EvalConfig(expr_pseudobulk="group_sum",
             metrics=["mae"], device="cpu", input_type=real_type,
             autodetect_input_type=True,
         ),
@@ -192,12 +194,14 @@ def test_compute_metrics_resolves_from_both_effective_sides(
     assert seen == [expected]
 
 
-@pytest.mark.parametrize("input_type,expected", [
-    ("counts", "bulk_lognorm"),
-    ("lognorm", "lognorm"),
+@pytest.mark.parametrize("expr_pseudobulk,input_type,expected", [
+    ("group_sum", "counts", "bulk_lognorm"),
+    ("group_sum", "lognorm", "lognorm"),
+    ("cell_mean", "counts", "cell_mean_lognorm"),
+    ("cell_mean", "lognorm", "cell_mean_lognorm"),
 ])
 def test_result_digest_call_site_receives_the_resolved_comparator(
-        monkeypatch, tmp_path, synthetic_counts_pair, input_type, expected):
+        monkeypatch, tmp_path, synthetic_counts_pair, expr_pseudobulk, input_type, expected):
     from cell_eval2 import run
     from cell_eval2.config import EvalConfig
 
@@ -217,7 +221,7 @@ def test_result_digest_call_site_receives_the_resolved_comparator(
     run.compute_metrics(
         pred, real,
         config=EvalConfig(
-            metrics=["mae"], device="cpu", input_type=input_type,
+            expr_pseudobulk=expr_pseudobulk, metrics=["mae"], device="cpu", input_type=input_type,
             cache_pred=str(tmp_path / "pred-cache"),
         ),
     )
@@ -248,10 +252,10 @@ def test_a_reference_bundle_records_the_comparator_it_was_given(
     # RECORDS, so asserting the shipped default would pass even if `build_reference` wrote a
     # constant instead of the config's value -- and it would break on every future default
     # move, as #268's 1e6 -> 5e4 did.
-    assert EvalConfig().bulk_target_sum != 250_000.0, "pick a value that is not the default"
+    assert EvalConfig(expr_pseudobulk="group_sum").bulk_target_sum != 250_000.0, "pick a value that is not the default"
     build_reference(
         real,
-        config=EvalConfig(metrics=["pds_cosine"], bulk_target_sum=250_000.0),
+        config=EvalConfig(expr_pseudobulk="group_sum", metrics=["pds_cosine"], bulk_target_sum=250_000.0),
         cache_dir=str(tmp_path), control_format="h5ad", comparator="bulk_lognorm",
     )
     meta = json.loads((tmp_path / "reference.json").read_text())
@@ -265,13 +269,13 @@ def test_score_piece_rejects_a_bulk_target_that_disagrees_with_the_bundle(
     from cell_eval2.partition_inmem import build_reference, score_piece
 
     pred, real = synthetic_counts_pair
-    built = EvalConfig(metrics=["pds_cosine"], bulk_target_sum=1_000_000.0)
+    built = EvalConfig(expr_pseudobulk="group_sum", metrics=["pds_cosine"], bulk_target_sum=1_000_000.0)
     build_reference(
         real, config=built, cache_dir=str(tmp_path), control_format="h5ad",
         comparator="bulk_lognorm",
     )
     piece = pred[pred.obs["target"] != "non-targeting"].copy()
-    consumer = EvalConfig(metrics=["pds_cosine"], bulk_target_sum=28_000.0)
+    consumer = EvalConfig(expr_pseudobulk="group_sum", metrics=["pds_cosine"], bulk_target_sum=28_000.0)
     with pytest.raises(ValueError, match=r"bulk_target_sum=28000.*bulk_target_sum=1000000"):
         score_piece(
             piece, str(tmp_path), config=consumer, comparator="bulk_lognorm",
@@ -284,14 +288,14 @@ def test_pred_control_builder_rejects_a_bulk_target_that_disagrees_with_the_bund
     from cell_eval2.partition_inmem import build_pred_control_reference, build_reference
 
     pred, real = synthetic_counts_pair
-    built = EvalConfig(metrics=["pds_cosine"], bulk_target_sum=1_000_000.0)
+    built = EvalConfig(expr_pseudobulk="group_sum", metrics=["pds_cosine"], bulk_target_sum=1_000_000.0)
     build_reference(
         real, config=built, cache_dir=str(tmp_path), control_format="h5ad",
         comparator="bulk_lognorm",
     )
     pred_path = tmp_path / "pred.h5ad"
     pred.write_h5ad(pred_path)
-    consumer = EvalConfig(metrics=["pds_cosine"], bulk_target_sum=28_000.0)
+    consumer = EvalConfig(expr_pseudobulk="group_sum", metrics=["pds_cosine"], bulk_target_sum=28_000.0)
     with pytest.raises(ValueError, match="bulk_target_sum"):
         build_pred_control_reference(
             str(pred_path), config=consumer, cache_dir=str(tmp_path),
@@ -332,7 +336,7 @@ def test_partition_one_sided_api_rejects_bulk_lognorm_for_a_lognorm_local_side(
     real = norm.to_normalization(real_counts, "counts", "lognorm", target_sum=1e4)
     with pytest.raises(ValueError, match="requires a counts local side"):
         build_reference(
-            real, config=EvalConfig(metrics=["pds_cosine"], input_type="lognorm"),
+            real, config=EvalConfig(expr_pseudobulk="group_sum", metrics=["pds_cosine"], input_type="lognorm"),
             cache_dir=str(tmp_path), control_format="h5ad", comparator="bulk_lognorm",
         )
 
@@ -348,7 +352,7 @@ def test_precompute_cache_rejects_invalid_bulk_lognorm_one_sided_runs(
         cfg = _partition_v1_config()
     else:
         real = norm.to_normalization(real, "counts", "lognorm", target_sum=1e4)
-        cfg = EvalConfig(metrics=["pds_cosine"], input_type="lognorm")
+        cfg = EvalConfig(expr_pseudobulk="group_sum", metrics=["pds_cosine"], input_type="lognorm")
     cfg.cache_real = str(tmp_path / "cache")
     with pytest.raises(ValueError, match="bulk_lognorm"):
         run.precompute_cache(real, side="real", config=cfg, comparator="bulk_lognorm")
@@ -361,26 +365,28 @@ def test_score_piece_rejects_a_comparator_mismatch(
 
     pred, real = synthetic_counts_pair
     build_reference(
-        real, config=EvalConfig(metrics=["pds_cosine"]), cache_dir=str(tmp_path),
+        real, config=EvalConfig(expr_pseudobulk="group_sum", metrics=["pds_cosine"]), cache_dir=str(tmp_path),
         control_format="h5ad", comparator="bulk_lognorm",
     )
     piece = pred[pred.obs["target"] != "non-targeting"].copy()
     with pytest.raises(ValueError, match="comparator") as excinfo:
         score_piece(
             piece, str(tmp_path),
-            config=EvalConfig(metrics=["pds_cosine"], input_type="lognorm"),
+            config=EvalConfig(expr_pseudobulk="group_sum", metrics=["pds_cosine"], input_type="lognorm"),
             comparator="lognorm",
         )
     message = str(excinfo.value)
     assert "lognorm" in message and "bulk_lognorm" in message
 
 
-@pytest.mark.parametrize("input_type,expected", [
-    ("counts", "bulk_lognorm"),
-    ("lognorm", "lognorm"),
+@pytest.mark.parametrize("expr_pseudobulk,input_type,expected", [
+    ("group_sum", "counts", "bulk_lognorm"),
+    ("group_sum", "lognorm", "lognorm"),
+    ("cell_mean", "counts", "cell_mean_lognorm"),
+    ("cell_mean", "lognorm", "cell_mean_lognorm"),
 ])
 def test_partition_writer_stamps_the_run_comparator(
-        tmp_path, synthetic_counts_pair, stub_gpudge, input_type, expected):
+        tmp_path, synthetic_counts_pair, stub_gpudge, expr_pseudobulk, input_type, expected):
     import json
     from cell_eval2.config import EvalConfig
     from cell_eval2.partition_inmem import build_reference, score_piece
@@ -389,7 +395,7 @@ def test_partition_writer_stamps_the_run_comparator(
     if input_type == "lognorm":
         pred = norm.to_normalization(pred, "counts", "lognorm", target_sum=1e4)
         real = norm.to_normalization(real, "counts", "lognorm", target_sum=1e4)
-    cfg = EvalConfig(metrics=["mae"], input_type=input_type, device="cpu")
+    cfg = EvalConfig(expr_pseudobulk=expr_pseudobulk, metrics=["mae"], input_type=input_type, device="cpu")
     ref_dir = tmp_path / "ref"
     parts_dir = tmp_path / "parts"
     build_reference(

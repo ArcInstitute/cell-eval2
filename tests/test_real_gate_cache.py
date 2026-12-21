@@ -85,7 +85,7 @@ def test_the_partition_payload_carries_the_gate(monkeypatch):
     monkeypatch.setitem(CATALOG, name, dataclasses.replace(
         CATALOG[name], real_gate=RealGate("rank_corr", lfc_direction="pos")))
     sem = result_semantics([name, "expr_mae"], comparator="lognorm")
-    # At least #391's 6; `test_partition` pins the current number exactly (7 since #397).
+    # At least #391's 6; `test_partition` pins the current number exactly (8 since #420).
     assert sem["schema"] == _PARTIAL_SEMANTICS_SCHEMA >= 6
     assert sem["metric_real_gate"] == [[name, ["rank_corr", 10, "pos"]], ["expr_mae", None]]
     assert sem["real_gate_semantics"] == _REAL_GATE_SEMANTICS == 1

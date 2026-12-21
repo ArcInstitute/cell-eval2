@@ -10,6 +10,9 @@ allow_discrete: false
 # The expression comparator's per-GROUP target sum (#264/#268). Declared here rather than
 # inherited from the dataclass default so reading this file tells you what v2 scores at.
 bulk_target_sum: 50000.0
+# Cell-first expression profile and its scale: what v2 scores at.
+expr_pseudobulk: cell_mean
+cell_mean_target_sum: 10000.0
 filter:
   filter_gene_min_cpm_cell: 5.0
 num_threads: -1
@@ -39,3 +42,5 @@ de:
   fdr_scope: per_pert
   auc_pval_floor: min_nonzero
   auc_pval_floor_value: 1.0e-10
+  # clip both log2FCs to ±5 before lfc_nmae (0.23.0)
+  lfc_nmae_clip: 5.0

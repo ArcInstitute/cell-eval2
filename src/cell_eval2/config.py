@@ -2,14 +2,58 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
+from numbers import Real
 from typing import Literal
 
 import yaml
 
-from .moments import DEFAULT_BULK_TARGET_SUM
+from .moments import DEFAULT_BULK_TARGET_SUM, DEFAULT_CELL_MEAN_TARGET_SUM
+
+DEFAULT_LFC_NMAE_CLIP = 5.0
+
+
+def check_lfc_nmae_clip(value) -> float | None:
+    """Validate and normalize the metric-time log2FC clip."""
+    if value is None:
+        return None
+    valid = isinstance(value, Real) and not isinstance(value, bool)
+    if valid:
+        try:
+            # Judge the float that is stored, so a stored value always revalidates
+            # (np.float32(0.01) is 0.0099999998 as a float).
+            stored = float(value)
+        except (TypeError, ValueError, OverflowError):
+            valid = False
+        else:
+            valid = math.isfinite(stored) and stored >= 0.01
+    if not valid:
+        raise ValueError(f"lfc_nmae_clip must be None or a finite float >= 0.01, got {value!r}")
+    return stored
+
+
+def effective_lfc_nmae_clip(cfg: EvalConfig) -> float | None:
+    """v1 never applies the metric-time clip."""
+    return None if cfg.version == "v1" else cfg.de.lfc_nmae_clip
+
+
+class _ConfigLoader(yaml.SafeLoader):
+    """Safe config YAML with exponent floats, without changing label loaders."""
+
+
+_ConfigLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:float",
+    re.compile(r"^[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[eE][-+]?[0-9]+$"),
+    list("-+0123456789."),
+)
+
+
+def load_config_yaml(stream) -> object:
+    return yaml.load(stream, Loader=_ConfigLoader)
+
 
 # Single source of truth for the runtime-enforced Literal value sets. Each is reused by
 # the matching __post_init__ validator so the annotation and the check cannot drift.
@@ -17,6 +61,7 @@ _VERSIONS = ("v1", "v2")
 _DEVICES = ("auto", "cuda", "cpu")
 _CONTROL_SOURCES = ("pred", "real")
 _INPUT_TYPES = ("counts", "lognorm")
+EXPR_PSEUDOBULKS = ("group_sum", "cell_mean")
 _DISTANCES = ("l1", "l2", "cosine")
 _RANK_DENOMINATORS = ("n", "n-1")
 _TIE_POLICIES = ("midrank", "position")
@@ -71,6 +116,88 @@ def target_gene_entry(target_gene_map, label):
     if target_gene_map.get(NO_TARGET_GENE_WILDCARD, UNMAPPED) is None:
         return None
     return UNMAPPED
+
+
+@dataclass(frozen=True)
+class AddedSetting:
+    """A setting added after 0.22.0, and when records leave it out (spec 2026-11-26 §3.2).
+
+    ``neutral`` is what a record without the key means: the value that reproduces the code
+    from before the setting existed (or, for a setting that matters only in a new mode, its
+    default). ``omit_when(d)`` is True where the setting cannot change any value of config
+    ``d``; when absent, the setting is omitted exactly while it holds ``neutral``.
+    """
+
+    path: tuple[str, ...]
+    neutral: object
+    omit_when: Callable[[Mapping], bool] | None = None
+
+
+# The neutral value reproduces code from before the setting existed (spec 2026-11-26
+# §3.2). Never declare one for a 0.22.0 field: that would move frozen digests. Only
+# cache.config_hash, baseline.config_digest and settings.build_settings omit these.
+def _expr_pseudobulk_inert(d):
+    return d.get("version") == "v1" or d.get("expr_pseudobulk", "group_sum") == "group_sum"
+
+
+def _cell_mean_target_sum_inert(d):
+    return not (d.get("version", "v2") == "v2"
+                and d.get("expr_pseudobulk", "group_sum") == "cell_mean")
+
+
+def _lfc_nmae_clip_inert(d):
+    return d.get("version") == "v1" or (d.get("de") or {}).get("lfc_nmae_clip") is None
+
+
+ADDED_SETTINGS: tuple[AddedSetting, ...] = (
+    AddedSetting(("de", "lfc_nmae_clip"), None, omit_when=_lfc_nmae_clip_inert),
+    AddedSetting(("expr_pseudobulk",), "group_sum", omit_when=_expr_pseudobulk_inert),
+    AddedSetting(("cell_mean_target_sum",), DEFAULT_CELL_MEAN_TARGET_SUM,
+                 omit_when=_cell_mean_target_sum_inert),
+)
+
+
+def omit_neutral(d: Mapping) -> dict:
+    """``d`` without every added setting the neutral rule omits (spec 2026-11-26 §3.2).
+
+    ``d`` is an ``EvalConfig.to_dict()``-shaped mapping, possibly already edited by its
+    caller; it is never mutated. A predicate sees the caller's ``d``, not the partly
+    pruned copy, so one omitted setting cannot change whether another is omitted.
+    """
+    result = dict(d)
+    for setting in ADDED_SETTINGS:
+        current = result
+        for part in setting.path[:-1]:
+            if not isinstance(current.get(part), Mapping):
+                break
+            current[part] = dict(current[part])
+            current = current[part]
+        else:
+            name = setting.path[-1]
+            if name not in current:
+                continue
+            value = current[name]
+            omit = (setting.omit_when(d) if setting.omit_when is not None else
+                    isinstance(value, bool) == isinstance(setting.neutral, bool)
+                    and value == setting.neutral)
+            if omit:
+                del current[name]
+    return result
+
+
+def active_settings(d: Mapping, paths: Iterable[tuple[str, ...]]) -> list[tuple[str, ...]]:
+    """Name settings a writer would retain, for replay (spec 2026-11-26 §3.2)."""
+    kept = omit_neutral(d)
+    active = []
+    for path in paths:
+        current = kept
+        for part in path:
+            if not isinstance(current, Mapping) or part not in current:
+                break
+            current = current[part]
+        else:
+            active.append(path)
+    return active
 
 
 @dataclass
@@ -153,8 +280,10 @@ class DEParams:
     fdr_scope: Literal["global", "per_pert"] = "per_pert"  # v1=global (pdex 0.1.27 pools all perts)
     auc_pval_floor: Literal["preserve", "clip", "replace_zero", "min_nonzero"] = "min_nonzero"  # v1=replace_zero (cell-eval)
     auc_pval_floor_value: float = 1e-10  # clip & replace_zero floor; min_nonzero's fallback when no p > 0; unused by preserve
+    lfc_nmae_clip: float | None = DEFAULT_LFC_NMAE_CLIP
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "lfc_nmae_clip", check_lfc_nmae_clip(self.lfc_nmae_clip))
         if self.sort_by not in _DE_SORT_KEYS:
             raise ValueError(f"sort_by must be one of {_DE_SORT_KEYS}, got {self.sort_by!r}")
         if not math.isfinite(self.min_abs_log2fc) or self.min_abs_log2fc < 0:
@@ -323,6 +452,12 @@ class EvalConfig:
     # the `lognorm` comparator, which never reads it.
     # APPENDED LAST on purpose -- see the gather_threads comment.
     bulk_target_sum: float = DEFAULT_BULK_TARGET_SUM
+    # How expression metrics form a group's profile (spec 2026-11-26 §3.1).
+    # cell_mean averages cell fractions; group_sum is the neutral value omitted
+    # from identities. v2 defaults to cell_mean; v1 ignores this setting.
+    expr_pseudobulk: Literal["group_sum", "cell_mean"] = "cell_mean"
+    # D39: pseudocount = 1e6/TS CPM; inert under group_sum and v1.
+    cell_mean_target_sum: float = DEFAULT_CELL_MEAN_TARGET_SUM
 
     def __post_init__(self) -> None:
         # Coerce the nested params FIRST. A caller may build `EvalConfig(de={...})` directly
@@ -350,18 +485,25 @@ class EvalConfig:
             )
         if self.input_type not in _INPUT_TYPES:
             raise ValueError(f"input_type must be one of {_INPUT_TYPES}, got {self.input_type!r}")
+        if self.expr_pseudobulk not in EXPR_PSEUDOBULKS:
+            raise ValueError(
+                f"expr_pseudobulk must be one of {EXPR_PSEUDOBULKS}, got {self.expr_pseudobulk!r}"
+            )
         if self.device not in _DEVICES:
             raise ValueError(f"device must be one of {_DEVICES}, got {self.device!r}")
         if self.pert_chunk <= 0:
             raise ValueError(f"pert_chunk must be a positive int, got {self.pert_chunk!r}")
         if self.target_sum is not None and (not math.isfinite(self.target_sum) or self.target_sum <= 0):
             raise ValueError(f"target_sum must be a finite float > 0 or None, got {self.target_sum!r}")
-        if (isinstance(self.bulk_target_sum, bool)
-                or not math.isfinite(self.bulk_target_sum)
-                or self.bulk_target_sum <= 0):
-            raise ValueError(
-                f"bulk_target_sum must be a positive finite float, got {self.bulk_target_sum!r}"
-            )
+        for name in ("bulk_target_sum", "cell_mean_target_sum"):
+            value = getattr(self, name)
+            try:
+                valid = not isinstance(value, bool) and math.isfinite(value) and value > 0
+            except (TypeError, ValueError):
+                valid = False
+            if not valid:
+                raise ValueError(f"{name} must be a positive finite float, got {value!r}")
+            setattr(self, name, float(value))  # D40 b: canonical identity for integer spellings.
         if not math.isfinite(self.max_counts_per_cell) or self.max_counts_per_cell <= 0:
             raise ValueError(
                 f"max_counts_per_cell must be a finite float > 0, got {self.max_counts_per_cell!r}"
@@ -499,7 +641,7 @@ class EvalConfig:
     @classmethod
     def from_yaml(cls, path: str) -> "EvalConfig":
         with open(path) as fh:
-            return cls.from_dict(yaml.safe_load(fh))
+            return cls.from_dict(load_config_yaml(fh))
 
     @classmethod
     def from_preset(cls, name: str) -> "EvalConfig":
@@ -524,4 +666,4 @@ class EvalConfig:
         from importlib.resources import files
 
         text = files("cell_eval2").joinpath("configs", f"{alias[name]}.yaml").read_text(encoding="utf-8")
-        return cls.from_dict(yaml.safe_load(text))
+        return cls.from_dict(load_config_yaml(text))
